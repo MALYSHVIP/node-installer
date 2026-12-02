@@ -130,6 +130,24 @@ request_letsencrypt_certificate certonly --webroot
         self.assertIn('TLS для node.example.com не выпущен', result.stderr)
         self.assertEqual((self.root / 'attempts').read_text(), 'attempt\n')
 
+    def test_fail2ban_reload_waits_for_the_control_socket(self):
+        self.shell("""
+SSH_JAIL="$T/ssh.local"
+PANEL_IPS=144.31.1.170
+sshd() { printf 'port 22\\n'; }
+apt_retry() { :; }
+systemctl() { :; }
+timeout() {
+  [[ "$*" == '2s fail2ban-client ping' ]]
+  if [[ ! -e "$T/starting" ]]; then touch "$T/starting"; return 255; fi
+  touch "$T/ready"
+}
+fail2ban-client() {
+  [[ "$1" == -t ]] || [[ "$1" == reload && -e "$T/ready" ]]
+}
+configure_ssh_protection
+""")
+
     def test_xhttp_tcp_requires_a_loopback_listener(self):
         self.shell("""
 XHTTP_DOMAIN=node.example.com
