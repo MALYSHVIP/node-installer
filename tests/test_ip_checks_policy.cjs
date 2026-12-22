@@ -30,7 +30,21 @@ test('preserves panel services and updates only the relevant DNS and routing rul
   const rule = filtered.routing.rules[1];
   assert.equal(rule.ruleTag, 'TOKERVPN-IP-CHECKS-BLOCK');
   assert.deepEqual(rule.inboundTag, ['first', 'second']);
-  assert.equal(rule.domain.length, 9);
+  assert.equal(rule.domain.length, 11);
+  assert.ok(rule.domain.includes('full:zapret.lovit.ru'));
+  assert.ok(rule.domain.includes('full:web-sp01.tut.net'));
+  assert.ok(!rule.domain.includes('full:lovit.ru'));
+  assert.ok(!rule.domain.includes('full:lk.lovit.ru'));
+  const address = filtered.routing.rules[2];
+  assert.deepEqual(address.ip, ['95.131.144.54/32']);
+  assert.deepEqual(address.inboundTag, rule.inboundTag);
+  assert.equal(address.outboundTag, rule.outboundTag);
+  assert.equal(address.domain, undefined);
+  assert.equal(rule.ip, undefined);
+  for (const block of [rule, address]) {
+    assert.equal(block.network, undefined);
+    assert.equal(block.port, undefined);
+  }
   assert.ok(rule.domain.includes('full:api.ipify.org'));
   assert.ok(rule.domain.includes('full:tracker-api.vk-analytics.ru'));
   assert.ok(rule.domain.includes('full:sdk-api.apptracer.ru'));
@@ -43,7 +57,7 @@ test('preserves panel services and updates only the relevant DNS and routing rul
   const blockedHosts = Object.fromEntries(rule.domain.map(domain => [domain, '#3']));
   assert.deepEqual(filtered.dns.hosts, { 'safe.example': '192.0.2.9', ...blockedHosts });
   assert.deepEqual(filtered.dns.servers, profile.dns.servers);
-  assert.deepEqual(filtered.routing.rules.filter((_, index) => index !== 1), profile.routing.rules);
+  assert.deepEqual(filtered.routing.rules.filter((_, index) => index !== 1 && index !== 2), profile.routing.rules);
   assert.deepEqual(filtered.outbounds[0], profile.outbounds[0]);
   assert.deepEqual(filtered.outbounds[2], { protocol: 'blackhole', tag: rule.outboundTag });
   assert.deepEqual(filtered.outbounds[1].settings.rules, [
@@ -64,6 +78,26 @@ test('reuses safe existing rules, including a profile already updated in the pan
   assert.deepEqual(withIpCheckPolicy({ ...profile, outbounds: [] }).outbounds.map(item => item.protocol),
     ['freedom', 'blackhole']);
   assert.deepEqual(withIpCheckPolicy({}), {});
+});
+
+test('upgrades the nine-domain policy, preserving user routes and filtering new inbounds', () => {
+  const prior = withIpCheckPolicy(profile);
+  prior.routing.rules.splice(2, 1);
+  prior.routing.rules[1].domain = prior.routing.rules[1].domain.slice(0, 9);
+  prior.outbounds[1].settings.rules[0].domain = prior.routing.rules[1].domain;
+  prior.dns.hosts['ZAPRET.LOVIT.RU.'] = '192.0.2.1';
+  prior.inbounds.push({ protocol: 'vless', tag: 'new-xhttp' });
+  const result = withIpCheckPolicy(prior);
+  assert.equal(result.routing.rules.length, 4);
+  assert.equal(result.outbounds[1].settings.rules.length, 2);
+  assert.equal(result.dns.hosts['ZAPRET.LOVIT.RU.'], undefined);
+  assert.equal(result.dns.hosts['full:zapret.lovit.ru'], '#3');
+  assert.equal(result.routing.rules[0], presetRule);
+  assert.deepEqual(result.routing.rules[3], profile.routing.rules[1]);
+  for (const entry of result.routing.rules.slice(1, 3)) {
+    assert.deepEqual(entry.inboundTag, ['first', 'second', 'new-xhttp']);
+  }
+  assert.deepEqual(withIpCheckPolicy(result), result);
 });
 
 test('rewrites only the config response on the Linux abstract socket', { skip: process.platform !== 'linux' }, async () => {

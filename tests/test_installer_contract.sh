@@ -156,6 +156,7 @@ fi
   }
   ask_secret() { PROMPT_VALUE='test-secret-not-validated'; }
 
+  parse_args install --advanced
   YES=0
   PANEL_IPS_INPUT='192.0.2.1'
   PANEL_IPS=''

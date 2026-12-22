@@ -259,7 +259,123 @@ harden_nginx_defaults
         self.assertIn("видимым вводом", output)
 
     def test_visible_secret_prompt(self):
-        self.shell("declare -f ask_secret | grep -q 'ask \"SECRET_KEY'; ! declare -f ask_secret | grep -q 'read -rs'")
+        self.shell("declare -f ask_secret | grep -q 'ask \"SECRET_KEY'; declare -f ask | grep -q 'read -e -r -p'")
+
+    def test_standard_install_does_not_override_advanced_or_maintenance(self):
+        self.shell("""
+PANEL_IPS_INPUT=192.0.2.1
+standard_install_requested
+( parse_args --dry-run; standard_install_requested )
+for mode in update repair; do
+  ( parse_args "$mode"; ! standard_install_requested )
+done
+for option in --advanced --yes --no-xhttp --no-hysteria --no-firewall --upgrade-system; do
+  ( parse_args install "$option"; ! standard_install_requested )
+done
+( SECRET_FILE=/tmp/unused; ! standard_install_requested )
+( XHTTP_DOMAIN_INPUT=node.example.com; ! standard_install_requested )
+""")
+
+    def test_standard_invalid_domain_blank_key_and_early_failure(self):
+        result = self.shell("""
+PANEL_IPS_INPUT=192.0.2.1
+load_saved_state() { :; }
+validate_existing_compose_overrides() { :; }
+create_backup() { echo UNEXPECTED_BACKUP >&2; }
+ask_bool() { echo UNEXPECTED_QUESTION >&2; exit 86; }
+ask() {
+  count=$((count + 1))
+  case "$count" in
+    1) PROMPT_VALUE=192.0.2.1 ;;
+    2) PROMPT_VALUE=node.example.com ;;
+    3) PROMPT_VALUE="" ;;
+    4) PROMPT_VALUE=short ;;
+    *) echo UNEXPECTED_INPUT >&2; exit 87 ;;
+  esac
+}
+count=0
+run_install
+""", ok=False)
+        self.assertIn("Некорректная длина SECRET_KEY", result.stderr)
+        self.assertIn("пустая строка", result.stderr)
+
+    def test_maintenance_keeps_saved_identity(self):
+        self.shell("""
+for mode in update repair; do
+  (
+    MODE="$mode"
+    PANEL_IPS_INPUT=192.0.2.1
+    load_saved_state() {
+      ENABLE_XHTTP=1
+      ENABLE_MASKED_BBR=0
+      XHTTP_DOMAIN_INPUT=old.example.com
+    }
+    detect_legacy_xhttp() { :; }
+    validate_existing_compose_overrides() { :; }
+    detect_existing_secret() { SECRET_VALUE="$(printf '%0128d' 1)"; }
+    ask() { echo UNEXPECTED_INPUT >&2; exit 88; }
+    collect_inputs
+    [[ "$STANDARD_INSTALL" == 0 && "$XHTTP_DOMAIN" == old.example.com && ${#SECRET_VALUE} == 128 ]]
+  )
+done
+""")
+
+    def test_transport_readiness_follows_the_selected_profile(self):
+        self.shell("""
+PROFILE_WAIT_SECONDS=0
+STANDARD_INSTALL=1
+ENABLE_XHTTP=1
+ENABLE_MASKED_BBR=0
+EXPECT_HYSTERIA=1
+XHTTP_TCP_PORT=17444
+REQUIRE_PROFILE_READY=1
+docker() { echo true; }
+systemctl() { :; }
+ss() { echo listener; }
+nginx() { :; }
+verify_local_tls_h2_alpn() { :; }
+read_live_profile_for_cover_check() { echo "$kind"; }
+verify_local_xhttp_h2_edge() { echo edge >>"$T/probes"; }
+xhttp_upstream_ready() { [[ "$kind" != hysteria-only ]]; }
+udp_port_listening() { [[ "$kind" != xhttp-only ]]; }
+hysteria_listener_line() { echo udp >>"$T/probes"; }
+for kind in xhttp-only hysteria-only mixed; do
+  : >"$T/probes"
+  verify_profile_transports
+  [[ "$PROFILE_VERIFIED" == 1 ]]
+  case "$kind" in
+    xhttp-only) [[ "$(cat "$T/probes")" == edge ]] ;;
+    hysteria-only) [[ "$(cat "$T/probes")" == udp ]] ;;
+    mixed) [[ "$(cat "$T/probes")" == $'edge\\nudp' ]] ;;
+  esac
+done
+REQUIRE_PROFILE_READY=0
+kind=pending
+verify_profile_transports
+[[ "$PROFILE_VERIFIED" == 0 ]]
+""")
+
+    def test_additional_hysteria_requires_owned_socket_and_managed_firewall(self):
+        self.shell("""
+STANDARD_INSTALL=1
+docker() { echo '42 xray'; }
+ss() { echo "UNCONN users:((xray,pid=$owner,fd=5))"; }
+write_firewall() { echo applied >>"$T/ufw"; }
+owner=43
+verify_additional_hysteria_listener
+[[ "$PUBLIC_UDP_PORTS" == 443 && ! -e "$T/ufw" ]]
+owner=42
+( PUBLIC_UDP_PORTS_EXPLICIT=x; verify_additional_hysteria_listener; [[ ! -e "$T/ufw" ]] )
+( MANAGE_FIREWALL=0; verify_additional_hysteria_listener; [[ ! -e "$T/ufw" ]] )
+verify_additional_hysteria_listener
+verify_additional_hysteria_listener
+[[ "$PUBLIC_UDP_PORTS" == 443,8443 && "$(cat "$T/ufw")" == applied ]]
+""")
+
+    def test_policy_payload_matches_pinned_digest(self):
+        module = SCRIPT.parent / "bin" / "tokervpn-ip-checks.cjs"
+        digest = hashlib.sha256(module.read_bytes()).hexdigest()
+        self.assertIn(f'IP_CHECKS_SHA256="{digest}"', SCRIPT.read_text())
 
     def test_booleans(self):
         self.shell("""

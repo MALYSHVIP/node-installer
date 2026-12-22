@@ -7,12 +7,16 @@ const CONFIG_PATH = '/internal/get-config';
 const NODE_MAIN = '/opt/app/dist/main.js';
 const RULE_TAG = 'TOKERVPN-IP-CHECKS-BLOCK';
 const LEGACY_DNS_DOMAIN = 'full:api.ipify.org';
-const DOMAINS = [
+const ADDRESS_TAG = 'TOKERVPN-LOVIT-ADDRESS-BLOCK';
+// Exact destination only. Do not resolve untrusted DNS answers into deny rules.
+const LOVIT_IP = '95.131.144.54/32';
+const PREVIOUS_DOMAINS = [
   'full:ipv4-internet.yandex.net', 'full:ipv6-internet.yandex.net',
   'full:ifconfig.me', LEGACY_DNS_DOMAIN, 'full:checkip.amazonaws.com',
   'full:ip.mail.ru', 'full:trace-flow.ru',
   'full:tracker-api.vk-analytics.ru', 'full:sdk-api.apptracer.ru',
 ];
+const DOMAINS = [...PREVIOUS_DOMAINS, 'full:zapret.lovit.ru', 'full:web-sp01.tut.net'];
 const DNS_ALIASES = new Set(DOMAINS.flatMap(domain => [domain, domain.slice('full:'.length)]));
 const PROXY_PROTOCOLS = new Set([
   'vless', 'vmess', 'trojan', 'hysteria', 'shadowsocks', 'socks', 'wireguard',
@@ -25,7 +29,8 @@ function isManagedDnsRule(rule) {
   }
   const domains = rule.domain;
   return (domains?.length === 1 && domains[0] === LEGACY_DNS_DOMAIN)
-    || (domains?.length === DOMAINS.length && DOMAINS.every(domain => domains.includes(domain)));
+    || [PREVIOUS_DOMAINS, DOMAINS].some(list => domains?.length === list.length
+      && list.every(domain => domains.includes(domain)));
 }
 
 function withIpCheckPolicy(config) {
@@ -80,24 +85,33 @@ function withIpCheckPolicy(config) {
 
   const rules = [...(config.routing?.rules ?? [])];
   const firstUserRule = rules[0]?.outboundTag === 'REMNAWAVE_API' ? 1 : 0;
-  const existing = rules.find(rule => /^TOKERVPN-IP-CHECKS-BLOCK(?:-local)*$/.test(rule.ruleTag)
-    && outbounds.some(outbound => outbound.protocol === 'blackhole' && outbound.tag === rule.outboundTag)
-    && inboundTags.every(tag => rule.inboundTag?.includes(tag))
-    && DOMAINS.every(domain => rule.domain?.includes(domain))
-    && Object.keys(rule).every(key => ['type', 'ruleTag', 'inboundTag', 'domain', 'outboundTag'].includes(key)));
-  if (rules[firstUserRule] !== existing || !existing) {
-    if (existing) {
-      rules.splice(rules.indexOf(existing), 1);
-    }
-    const tags = new Set(rules.map(rule => rule.ruleTag));
-    let ruleTag = RULE_TAG;
-    while (tags.has(ruleTag) && !existing) {
+  // Xray ANDs different fields of a rule. Separate destination IP and
+  // domain rules cover both name-based and already resolved TCP/UDP traffic.
+  function putBlockRule(position, baseTag, field, values) {
+    const index = rules.findIndex(rule => {
+      const current = rule[field];
+      return new RegExp('^' + baseTag + '(?:-local)*$').test(rule.ruleTag)
+        && outbounds.some(outbound => outbound.protocol === 'blackhole' && outbound.tag === rule.outboundTag)
+        && Array.isArray(rule.inboundTag) && Array.isArray(current)
+        && (values.every(value => current.includes(value))
+          || (field === 'domain' && current.length === PREVIOUS_DOMAINS.length
+            && PREVIOUS_DOMAINS.every(value => current.includes(value))))
+        && Object.keys(rule).every(key => ['type', 'ruleTag', 'inboundTag', field, 'outboundTag'].includes(key));
+    });
+    const old = index === -1 ? null : rules.splice(index, 1)[0];
+    let ruleTag = old?.ruleTag ?? baseTag;
+    while (rules.some(rule => rule.ruleTag === ruleTag)) {
       ruleTag += '-local';
     }
-    rules.splice(firstUserRule, 0, existing ?? {
-      type: 'field', ruleTag, inboundTag: inboundTags, domain: DOMAINS, outboundTag: blockTag,
+    rules.splice(position, 0, {
+      type: 'field', ruleTag,
+      inboundTag: [...new Set([...(old?.inboundTag ?? []), ...inboundTags])],
+      [field]: [...new Set([...(old?.[field] ?? []), ...values])],
+      outboundTag: old?.outboundTag ?? blockTag,
     });
   }
+  putBlockRule(firstUserRule, RULE_TAG, 'domain', DOMAINS);
+  putBlockRule(firstUserRule + 1, ADDRESS_TAG, 'ip', [LOVIT_IP]);
   const inbounds = config.inbounds.map(inbound => {
     if (!isClientInbound(inbound) || inbound.sniffing != null) {
       return inbound;

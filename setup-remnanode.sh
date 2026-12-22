@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.16"
+INSTALLER_VERSION="4.1.17"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -36,7 +36,7 @@ NODE_ROOT="/opt/remnanode"
 COMPOSE_FILE="$NODE_ROOT/docker-compose.yml"
 ENV_FILE="$NODE_ROOT/.env"
 IP_CHECKS_MODULE="tokervpn-ip-checks.cjs"
-IP_CHECKS_SHA256="912d52cff3c8ebc46811bc220665d761ebc148e9a3693ffc382e09eb3b2e0225"
+IP_CHECKS_SHA256="10f008a786945aca0042ecb20dcdd559c6451613d5596486b74a66e25ea07b0c"
 IP_CHECKS_CONTAINER_FILE="/opt/app/tokervpn-ip-checks.cjs"
 TLS_DIR="/etc/remnanode/tls"
 LOG_DIR="/var/log/remnanode"
@@ -119,6 +119,8 @@ MASKED_BBR_PASSWORD_FILE="$STATE_DIR/masked-bbr-password"
 HYSTERIA_COVER_STATUS="not-checked"
 
 MODE="install"
+STANDARD_INSTALL=0
+ADVANCED_INSTALL=0
 YES="${YES:-0}"
 DRY_RUN="${DRY_RUN:-0}"
 PROMPT_TIMEOUT="${PROMPT_TIMEOUT:-900}"
@@ -165,8 +167,10 @@ ENABLE_XHTTP="${ENABLE_XHTTP:-auto}"
 XHTTP_DOMAIN_INPUT="${XHTTP_DOMAIN:-}"
 ENABLE_MASKED_BBR="${ENABLE_MASKED_BBR:-auto}"
 MASKED_BBR_DOMAIN_INPUT="${MASKED_BBR_DOMAIN:-}"
-XHTTP_PATH="${XHTTP_PATH:-/stable-in-443/}"
-XHTTP_SOCKET="${XHTTP_SOCKET:-/dev/shm/xrxh-stable.socket}"
+DEFAULT_XHTTP_PATH=/stable-in-443/
+DEFAULT_XHTTP_SOCKET=/dev/shm/xrxh-stable.socket
+XHTTP_PATH="${XHTTP_PATH:-$DEFAULT_XHTTP_PATH}"
+XHTTP_SOCKET="${XHTTP_SOCKET:-$DEFAULT_XHTTP_SOCKET}"
 XHTTP_TCP_PORT="${XHTTP_TCP_PORT:-}"
 LETSENCRYPT_EMAIL="${LETSENCRYPT_EMAIL:-}"
 TLS_CERT_FILE="${TLS_CERT_FILE:-}"
@@ -403,7 +407,7 @@ prepare_package_network() {
 }
 
 # The sudo relay owns the user terminal. Reading an ancestor PTY competes
-# with it and sees raw CR bytes. Always read our own terminal with Readline.
+# with it and sees raw CR bytes. Always read our own terminal.
 open_prompt_input() {
   if [[ -n "$PROMPT_INPUT_FD" && -t "$PROMPT_INPUT_FD" ]]; then
     return 0
@@ -429,10 +433,11 @@ ask() {
 
   open_prompt_input || \
     die "Не удалось открыть SSH-терминал для ввода. Передайте параметры через PANEL_IP/PANEL_IPS, XHTTP_DOMAIN и SECRET_FILE."
-  # Readline handles a single CR (Enter), editing and paste through the
-  # controlling terminal. The builtin runs in sudo's directly monitored child.
-  printf '\n[INPUT] %s\n' "$prompt" >&2
-  IFS= read -e -r -t "$PROMPT_TIMEOUT" -u "$PROMPT_INPUT_FD" value || rc=$?
+  # Both values are intentionally visible while editing. Prompt through
+  # Readline only after it has taken control of the terminal. The builtin
+  # stays in sudo's monitored child and accepts long pasted keys.
+  IFS= read -e -r -p $'\n[INPUT] '"$prompt"$'\n' \
+    -t "$PROMPT_TIMEOUT" -u "$PROMPT_INPUT_FD" value || rc=$?
 
   (( rc == 0 )) || die "Ввод не получен или прерван на запросе: $prompt (таймаут ${PROMPT_TIMEOUT}s)."
   PROMPT_VALUE="$value"
@@ -440,7 +445,7 @@ ask() {
 
 ask_secret() {
   while true; do
-    ask "SECRET_KEY из карточки ноды (ввод отображается): "
+    ask "SECRET_KEY из карточки ноды в мастер-панели (ввод отображается): "
     [[ -n "$(trim "$PROMPT_VALUE")" ]] && return 0
     warn "Получена пустая строка. Вставьте SECRET_KEY и нажмите Enter один раз."
   done
@@ -489,7 +494,7 @@ Options:
   --xhttp-socket PATH       Default: /dev/shm/xrxh-stable.socket
   --no-xhttp                Удалить legacy xHTTP-конфиг этого installer
   --no-hysteria             Не требовать и не проверять Hysteria/UDP
-  --hysteria                Проверять Hysteria/UDP (на новой ноде выключено)
+  --hysteria                Проверять Hysteria/UDP
   --require-profile-ready   При неготовом профиле считать установку неуспешной
   --quic-tuning             Opt-in изменение offload/qdisc сетевого интерфейса
   --no-quic-tuning          Не применять offload/qdisc (по умолчанию)
@@ -511,6 +516,7 @@ Options:
   --allow-no-net-admin      Не считать отсутствие NET_ADMIN ошибкой
   --upgrade-system          Выполнить обычный apt-get upgrade
   --backup PATH             Backup для команды rollback
+  --advanced                Ручной выбор транспортов и подтверждение плана
   --dry-run                 Только проверить и показать план
   --yes                     Не задавать подтверждающие вопросы
   -h, --help                Показать справку
@@ -518,6 +524,8 @@ Options:
 Secrets:
   Передайте SECRET_FILE=/root/node-secret.txt или вставьте SECRET_KEY в
   интерактивном запросе с видимым вводом. Не передавайте secret аргументом процесса.
+  Обычный install с PANEL_IP запрашивает домен и SECRET_KEY заново.
+  После ввода начнётся установка с перезапуском ноды. Для проверки есть --dry-run.
 
 Examples (run on the NODE, not the master-panel):
   sudo bash setup-remnanode.sh install --panel-ip 192.0.2.1
@@ -564,6 +572,11 @@ parse_args() {
   fi
 
   while [[ $# -gt 0 ]]; do
+    # Keep confirmation for custom installations, especially host-wide options.
+    case "$1" in
+      --panel-ip|--panel-ips|--dry-run) ;;
+      *) ADVANCED_INSTALL=1 ;;
+    esac
     case "$1" in
       --panel-ip)
         need_arg "$@"
@@ -751,6 +764,9 @@ parse_args() {
         need_arg "$@"
         BACKUP_REQUEST="$2"
         shift 2
+        ;;
+      --advanced)
+        shift
         ;;
       --dry-run)
         DRY_RUN=1
@@ -1352,7 +1368,12 @@ detect_existing_secret() {
     value="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' remnanode 2>/dev/null | sed -n 's/^SECRET_KEY=//p' | first_line)"
   fi
 
-  value="$(trim "$value")"
+  normalize_node_secret "$value"
+}
+
+normalize_node_secret() {
+  local value
+  value="$(trim "$1")"
   value="${value#SECRET_KEY=}"
   if [[ "$value" == \"*\" && "$value" == *\" ]]; then
     value="${value:1:${#value}-2}"
@@ -1433,10 +1454,49 @@ for key, name in files.items():
     die "nodeCertPem и nodeKeyPem в SECRET_KEY не образуют пару."
 }
 
+# Decide before loading any previous installation. Explicit profile options,
+# unattended deployments, update and repair keep their original semantics.
+standard_install_requested() {
+  [[ "$MODE" == install && -n "$PANEL_IPS_INPUT" && "$ADVANCED_INSTALL" == 0 ]] &&
+    ! bool_true "$YES" &&
+    [[ -z "$XHTTP_DOMAIN_INPUT$MASKED_BBR_DOMAIN_INPUT$SECRET_FILE$SECRET_INPUT" &&
+       -z "$ENABLE_XHTTP_EXPLICIT$ENABLE_MASKED_BBR_EXPLICIT$EXPECT_HYSTERIA_EXPLICIT" &&
+       -z "$XHTTP_PATH_EXPLICIT$XHTTP_SOCKET_EXPLICIT$XHTTP_TCP_PORT_EXPLICIT" &&
+       -z "$HYSTERIA_PORT_EXPLICIT$ENABLE_BBR_EXPLICIT$TLS_CERT_FILE$TLS_KEY_FILE" ]]
+}
+
+configure_standard_install() {
+  # Only the panel supplies Xray's users, QUIC congestion and optional masking.
+  # Never invent a Salamander password for a panel-managed profile.
+  ENABLE_XHTTP=1
+  XHTTP_DOMAIN_INPUT=""
+  XHTTP_PATH="$DEFAULT_XHTTP_PATH"
+  XHTTP_SOCKET="$DEFAULT_XHTTP_SOCKET"
+  XHTTP_TCP_PORT=""
+  ENABLE_MASKED_BBR=0
+  MASKED_BBR_DOMAIN_INPUT=""
+  MASKED_BBR_DOMAIN=""
+  EXPECT_HYSTERIA=1
+  HYSTERIA_PORT=443
+  ENABLE_BBR=1
+  SECRET_VALUE=""
+  if ! bool_true "$DRY_RUN"; then
+    log "После ввода домена и SECRET_KEY установка начнётся автоматически. Действующая нода перезапустится. Для отмены нажмите Ctrl+C."
+  fi
+}
+
 collect_inputs() {
   local required_port=""
+  STANDARD_INSTALL=0
+  if standard_install_requested; then
+    STANDARD_INSTALL=1
+  fi
   load_saved_state
-  detect_legacy_xhttp
+  if bool_true "$STANDARD_INSTALL"; then
+    configure_standard_install
+  else
+    detect_legacy_xhttp
+  fi
   validate_existing_compose_overrides
 
   PANEL_IPS="$(normalize_panel_ips "$PANEL_IPS_INPUT")"
@@ -1503,8 +1563,15 @@ collect_inputs() {
     if [[ -z "$XHTTP_DOMAIN" ]]; then
       bool_true "$YES" && die "Для xHTTP нужен XHTTP_DOMAIN."
       while ! validate_domain "$XHTTP_DOMAIN"; do
-        ask 'Домен xHTTP: '
+        if bool_true "$STANDARD_INSTALL"; then
+          ask 'Домен ноды для XHTTP и Hysteria 2: '
+        else
+          ask 'Домен xHTTP: '
+        fi
         XHTTP_DOMAIN="$(normalize_domain "$PROMPT_VALUE")"
+        if bool_true "$STANDARD_INSTALL" && [[ "$XHTTP_DOMAIN" =~ ^[0-9.]+$ ]]; then
+          XHTTP_DOMAIN=""
+        fi
         validate_domain "$XHTTP_DOMAIN" || warn "Введите корректный домен и нажмите Enter один раз."
       done
     fi
@@ -1542,11 +1609,14 @@ collect_inputs() {
       warn "Локальная TLS-пара Hysteria отсутствует: сертификат должен передаваться панелью в профиле. Иначе задайте TLS_CERT_FILE/TLS_KEY_FILE."
     fi
   fi
-  detect_existing_secret
+  if ! bool_true "$STANDARD_INSTALL"; then
+    detect_existing_secret
+  fi
   if [[ -z "$SECRET_VALUE" ]]; then
     bool_true "$YES" && die "В non-interactive режиме нужен SECRET_FILE или SECRET_KEY."
     ask_secret
-    SECRET_VALUE="$PROMPT_VALUE"
+    normalize_node_secret "$PROMPT_VALUE"
+    PROMPT_VALUE=""
   fi
   validate_secret_basic
   validate_settings
@@ -5574,7 +5644,7 @@ configure_xhttp_module() {
   elif bool_true "$ENABLE_MASKED_BBR"; then
     log "Настраиваю TLS и обычное HTTPS-прикрытие для masked BBR; UDP/443 остаётся у Hysteria"
   else
-    log "Настраиваю optional xHTTP module без HTTP/3 и без подмен RemnaNode"
+    log "Настраиваю Nginx и XHTTP на TCP/443. UDP/443 остаётся доступен для Hysteria 2 из панели."
   fi
   check_xhttp_port_conflicts
   ensure_nginx_hash_tuning
@@ -6498,6 +6568,28 @@ verify_local_tls_h2_alpn() {
     LC_ALL=C grep -aFq 'ALPN protocol: h2'
 }
 
+# The extra UDP listener belongs only to a subset of the panel profiles.
+# Do not expose a port just because an arbitrary process has bound it.
+verify_additional_hysteria_listener() {
+  local line="" listeners="" pids=""
+  listeners="$(ss -H -lunp 'sport = :8443' 2>/dev/null || true)"
+  pids="$(docker top remnanode -eo pid,comm 2>/dev/null | awk '$2 ~ /^(xray|rw-core)$/ {print $1}' || true)"
+  while IFS= read -r line; do
+    if [[ ! "$line" =~ pid=([0-9]+), ]] || ! grep -Fxq "${BASH_REMATCH[1]}" <<<"$pids"; then
+      profile_not_ready "Не подтверждён дополнительный вход Hysteria 2 на UDP/8443 в контейнере ноды. Правила доступа не расширены."
+      return 0
+    fi
+  done <<<"$listeners"
+  port_in_csv 8443 "$PUBLIC_UDP_PORTS" && return 0
+  if bool_true "$STANDARD_INSTALL" && bool_true "$MANAGE_FIREWALL" && [[ -z "$PUBLIC_UDP_PORTS_EXPLICIT" ]]; then
+    PUBLIC_UDP_PORTS="${PUBLIC_UDP_PORTS:+$PUBLIC_UDP_PORTS,}8443"
+    write_firewall
+    log "Разрешён дополнительный вход активного профиля Hysteria 2 на UDP/8443."
+  else
+    warn "Профиль использует UDP/8443. Проверьте доступность порта в своих правилах firewall."
+  fi
+}
+
 verify_profile_transports() {
   local deadline=$((SECONDS + PROFILE_WAIT_SECONDS))
   local xhttp_ready=1
@@ -6505,32 +6597,33 @@ verify_profile_transports() {
   local listener_line=""
   local core_ready=0
   local check_xhttp="$ENABLE_XHTTP" check_hysteria="$EXPECT_HYSTERIA"
-  local transports="" transport_kind="unknown"
+  local transport_kind="" extra_hysteria="" summary=""
   local first_probe=1
 
   bool_true "$VERIFY_PROFILE_TRANSPORTS" || return 0
   PROFILE_VERIFIED=1
-  if transports="$(read_live_profile_for_cover_check transports 2>/dev/null)"; then
-    transport_kind="$(printf '%s' "$transports" | python3 -c '
-import json,sys
-p=json.load(sys.stdin)
-print("hysteria-only" if p.get("hysteria",0)>0 and p.get("xhttp",0)==0 else "mixed" if p.get("hysteria",0)>0 else "other")
-')"
-    if [[ "$transport_kind" == hysteria-only ]]; then
-      check_xhttp=0
-      check_hysteria=1
-      log "Профиль панели использует Hysteria: Nginx работает как HTTPS-прикрытие; не требую отсутствующий VLESS/xHTTP socket."
-    elif [[ "$transport_kind" == mixed ]]; then
-      check_hysteria=1
-    fi
-  fi
-  log "Проверяю активные транспорты профиля: xHTTP=$check_xhttp Hysteria=$check_hysteria"
-  deadline=$((SECONDS + PROFILE_WAIT_SECONDS))
   while (( first_probe == 1 || SECONDS <= deadline )); do
     first_probe=0
     core_ready=0
     if [[ "$(docker exec remnanode /command/s6-svstat -o up /run/service/xray 2>/dev/null || true)" == true ]]; then
       core_ready=1
+    fi
+    # The API can become ready before the panel has delivered the first profile.
+    if (( core_ready == 1 )) && [[ -z "$transport_kind" || "$transport_kind" == pending ]] &&
+       summary="$(read_live_profile_for_cover_check transports 2>/dev/null)"; then
+      read -r transport_kind extra_hysteria <<<"$summary"
+      case "$transport_kind" in
+        hysteria-only)
+          check_xhttp=0
+          check_hysteria=1
+          ;;
+        xhttp-only)
+          if bool_true "$ENABLE_XHTTP" && ! bool_true "$ENABLE_MASKED_BBR" && [[ -z "$EXPECT_HYSTERIA_EXPLICIT" ]]; then
+            check_hysteria=0
+          fi
+          ;;
+        mixed) check_hysteria=1 ;;
+      esac
     fi
     xhttp_ready=1
     hysteria_ready=1
@@ -6541,11 +6634,17 @@ print("hysteria-only" if p.get("hysteria",0)>0 and p.get("xhttp",0)==0 else "mix
     if bool_true "$check_hysteria"; then
       udp_port_listening "$HYSTERIA_PORT" || hysteria_ready=0
     fi
-    (( core_ready == 1 && xhttp_ready == 1 && hysteria_ready == 1 )) && break
+    if (( core_ready == 1 && xhttp_ready == 1 && hysteria_ready == 1 )) && [[ "$transport_kind" != pending ]]; then
+      break
+    fi
     (( SECONDS >= deadline )) && break
     sleep 2
   done
 
+  log "Проверяю активные транспорты профиля: xHTTP=$check_xhttp Hysteria=$check_hysteria"
+  if [[ "$transport_kind" == pending ]] && bool_true "$STANDARD_INSTALL"; then
+    profile_not_ready "Панель ещё не передала входы XHTTP или Hysteria 2."
+  fi
   (( core_ready == 1 )) || profile_not_ready "Xray не запущен под s6: назначьте валидный профиль в панели и проверьте xray-logs."
 
   if bool_true "$ENABLE_XHTTP"; then
@@ -6574,6 +6673,9 @@ print("hysteria-only" if p.get("hysteria",0)>0 and p.get("xhttp",0)==0 else "mix
     listener_line="$(hysteria_listener_line)"
     if [[ "$listener_line" == *users:* ]] && ! hysteria_listener_is_expected "$listener_line"; then
       profile_not_ready "UDP/$HYSTERIA_PORT слушает посторонний процесс вместо RemnaNode/Xray: $listener_line"
+    fi
+    if [[ "$extra_hysteria" == udp8443 ]]; then
+      verify_additional_hysteria_listener
     fi
   fi
 }
@@ -6621,6 +6723,7 @@ try:
                 'ifconfig.me', 'api.ipify.org', 'checkip.amazonaws.com',
                 'ip.mail.ru', 'trace-flow.ru',
                 'tracker-api.vk-analytics.ru', 'sdk-api.apptracer.ru',
+                'zapret.lovit.ru', 'web-sp01.tut.net',
             )}
             protocols = {'vless', 'vmess', 'trojan', 'hysteria', 'shadowsocks', 'socks', 'wireguard'}
             inbounds = {item['tag'] for item in config.get('inbounds', [])
@@ -6630,10 +6733,14 @@ try:
                 raise SystemExit(0)
             blackholes = {item.get('tag') for item in config.get('outbounds', [])
                           if item.get('protocol') == 'blackhole'}
-            rule = next((item for item in config.get('routing', {}).get('rules', [])
-                         if item.get('outboundTag') != 'REMNAWAVE_API'), {})
+            rules = [item for item in config.get('routing', {}).get('rules', [])
+                     if item.get('outboundTag') != 'REMNAWAVE_API']
+            rule, address = (rules + [{}, {}])[:2]
             hosts = config.get('dns', {}).get('hosts', {})
             applied = (rule.get('outboundTag') in blackholes
+                       and address.get('outboundTag') in blackholes
+                       and inbounds <= set(address.get('inboundTag', []))
+                       and '95.131.144.54/32' in address.get('ip', [])
                        and inbounds <= set(rule.get('inboundTag', []))
                        and domains <= set(rule.get('domain', []))
                        and all(hosts.get(domain) == '#3' for domain in domains))
@@ -6641,10 +6748,14 @@ try:
             raise SystemExit(0)
         if len(sys.argv) > 1 and sys.argv[1] == 'transports':
             inbounds = config.get('inbounds', [])
-            print(json.dumps({
-                'hysteria': sum(i.get('protocol') == 'hysteria' for i in inbounds),
-                'xhttp': sum(i.get('streamSettings', {}).get('network') in ('xhttp', 'splithttp') for i in inbounds)
-            }))
+            hy = [i for i in inbounds if i.get('protocol') == 'hysteria']
+            xh = any((i.get('streamSettings') or {}).get('network') in ('xhttp', 'splithttp')
+                     for i in inbounds)
+            kind = ('mixed' if hy and xh else 'hysteria-only' if hy else
+                    'xhttp-only' if xh else 'pending')
+            extra = any(str(i.get('port')) == '8443' and i.get('listen', '0.0.0.0') in ('0.0.0.0', '::')
+                        for i in hy)
+            print(kind, 'udp8443' if extra else '')
             raise SystemExit(0)
         # Remove accounts and all unrelated fields BEFORE writing to the pipe.
         result = []
@@ -7084,7 +7195,7 @@ run_install() {
     return 0
   fi
 
-  if ! bool_true "$YES"; then
+  if ! bool_true "$YES" && ! bool_true "$STANDARD_INSTALL"; then
     ask_bool 'Применить этот план? Краткий перезапуск ноды прервёт подключения. [y/д/N/н]'
     bool_true "$PROMPT_VALUE" || {
       log "Отменено: изменений нет."
