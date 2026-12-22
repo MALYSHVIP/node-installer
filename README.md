@@ -1,4 +1,4 @@
-# RemnaNode Installer 4.1.12
+# RemnaNode Installer 4.1.13
 
 Установщик Remnawave Node 3.4.2 с проверенной схемой masked BBR:
 

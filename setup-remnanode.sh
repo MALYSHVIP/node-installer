@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.12"
+INSTALLER_VERSION="4.1.13"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -4313,6 +4313,12 @@ EOF
   apt_retry install -y --no-install-recommends fail2ban python3-systemd
   fail2ban-client -t
   systemctl enable --now fail2ban.service
+  # With Type=simple systemd can report success before Fail2ban binds its socket.
+  local deadline=$((SECONDS + 20))
+  until timeout 2s fail2ban-client ping >/dev/null 2>&1; do
+    (( SECONDS < deadline )) || die "Fail2ban не открыл управляющий сокет. Смотрите journalctl -u fail2ban.service."
+    sleep 1
+  done
   fail2ban-client reload
 }
 
