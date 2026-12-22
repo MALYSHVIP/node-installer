@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.11"
+INSTALLER_VERSION="4.1.12"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -56,6 +56,10 @@ XHTTP_GUARD_SCRIPT="/usr/local/sbin/remnanode-xhttp-socket-guard.sh"
 XHTTP_GUARD_SERVICE="/etc/systemd/system/remnanode-xhttp-socket-guard.service"
 XHTTP_GUARD_TIMER="/etc/systemd/system/remnanode-xhttp-socket-guard.timer"
 XHTTP_GUARD_MARKER="/run/remnanode-xhttp-guard.last-restart"
+CASCADE_CONFIG="/etc/remnanode/cascade-reconcile.json"
+CASCADE_SCRIPT="/usr/local/sbin/remnanode-cascade-reconcile"
+CASCADE_SERVICE="/etc/systemd/system/remnanode-cascade-reconcile.service"
+CASCADE_TIMER="/etc/systemd/system/remnanode-cascade-reconcile.timer"
 QUIC_RUNTIME_SCRIPT="/usr/local/sbin/remnanode-quic-runtime.sh"
 QUIC_RUNTIME_SERVICE="/etc/systemd/system/remnanode-quic-runtime.service"
 SPAMHAUS_EGRESS_GUARD_SCRIPT="/usr/local/sbin/remnanode-spamhaus-egress-guard.sh"
@@ -101,6 +105,7 @@ NGINX_CONF_D_BOOTSTRAP="/etc/nginx/conf.d/remnanode-acme-bootstrap.conf"
 NGINX_BOOTSTRAP_ENABLED="$NGINX_SITES_ENABLED_BOOTSTRAP"
 NGINX_ACME_ROOT="/var/www/remnanode-acme"
 CERT_DEPLOY_HOOK="/etc/letsencrypt/renewal-hooks/deploy/50-remnanode-tls"
+CERTBOT_DNS_CREDENTIALS="/etc/letsencrypt/cloudflare-remnanode.ini"
 NGINX_CAPACITY_DROPIN="/etc/systemd/system/nginx.service.d/60-remnanode-capacity.conf"
 NGINX_LOCK_FILE="/run/lock/remnanode-nginx.lock"
 COVER_ROOT="/var/www/remnanode-cover"
@@ -124,6 +129,7 @@ ENABLE_XHTTP_EXPLICIT="${ENABLE_XHTTP+x}"
 ENABLE_MASKED_BBR_EXPLICIT="${ENABLE_MASKED_BBR+x}"
 XHTTP_PATH_EXPLICIT="${XHTTP_PATH+x}"
 XHTTP_SOCKET_EXPLICIT="${XHTTP_SOCKET+x}"
+XHTTP_TCP_PORT_EXPLICIT="${XHTTP_TCP_PORT+x}"
 MANAGE_FIREWALL_EXPLICIT="${MANAGE_FIREWALL+x}"
 PUBLIC_TCP_PORTS_EXPLICIT="${PUBLIC_TCP_PORTS+x}"
 PUBLIC_UDP_PORTS_EXPLICIT="${PUBLIC_UDP_PORTS+x}"
@@ -157,6 +163,7 @@ ENABLE_MASKED_BBR="${ENABLE_MASKED_BBR:-auto}"
 MASKED_BBR_DOMAIN_INPUT="${MASKED_BBR_DOMAIN:-}"
 XHTTP_PATH="${XHTTP_PATH:-/stable-in-443/}"
 XHTTP_SOCKET="${XHTTP_SOCKET:-/dev/shm/xrxh-stable.socket}"
+XHTTP_TCP_PORT="${XHTTP_TCP_PORT:-}"
 LETSENCRYPT_EMAIL="${LETSENCRYPT_EMAIL:-}"
 TLS_CERT_FILE="${TLS_CERT_FILE:-}"
 TLS_KEY_FILE="${TLS_KEY_FILE:-}"
@@ -1069,6 +1076,21 @@ validate_xhttp() {
   [[ "$XHTTP_PATH" != *..* && "$XHTTP_PATH" != *//* ]] || die "Опасный XHTTP_PATH."
   [[ "$XHTTP_SOCKET" =~ ^/dev/shm/[A-Za-z0-9._-]+\.(socket|sock)$ ]] || \
     die "XHTTP_SOCKET должен быть безопасным socket-файлом непосредственно в /dev/shm."
+  if [[ -n "$XHTTP_TCP_PORT" ]]; then
+    [[ "$XHTTP_TCP_PORT" =~ ^[1-9][0-9]{3,4}$ ]] && \
+      (( XHTTP_TCP_PORT >= 1024 && XHTTP_TCP_PORT <= 65535 )) && \
+      [[ "$XHTTP_TCP_PORT" != "$NODE_PORT" && "$XHTTP_TCP_PORT" != 47800 ]] || \
+      die "XHTTP_TCP_PORT должен быть отдельным локальным TCP-портом (1024-65535, кроме control port и 47800)."
+  fi
+}
+
+xhttp_upstream_ready() {
+  if [[ -z "$XHTTP_TCP_PORT" ]]; then
+    [[ -S "$XHTTP_SOCKET" ]]
+  else
+    ss -H -ltn "sport = :$XHTTP_TCP_PORT" | awk -v local="127.0.0.1:$XHTTP_TCP_PORT" \
+      '$4 == local { found=1 } $4 != local && $4 !~ /^\[::1\]:/ { public=1 } END { exit(!found || public) }'
+  fi
 }
 
 validate_ports_csv() {
@@ -1230,6 +1252,15 @@ load_saved_state() {
   [[ -n "$ENABLE_MASKED_BBR_EXPLICIT" || -z "${SAVED_ENABLE_MASKED_BBR:-}" ]] || ENABLE_MASKED_BBR="$SAVED_ENABLE_MASKED_BBR"
   [[ -n "$XHTTP_PATH_EXPLICIT" || -z "${SAVED_XHTTP_PATH:-}" ]] || XHTTP_PATH="$SAVED_XHTTP_PATH"
   [[ -n "$XHTTP_SOCKET_EXPLICIT" || -z "${SAVED_XHTTP_SOCKET:-}" ]] || XHTTP_SOCKET="$SAVED_XHTTP_SOCKET"
+  if [[ -z "$XHTTP_TCP_PORT_EXPLICIT" && -z "$XHTTP_SOCKET_EXPLICIT" ]]; then
+    if [[ -n "${SAVED_XHTTP_TCP_PORT+x}" ]]; then
+      XHTTP_TCP_PORT="$SAVED_XHTTP_TCP_PORT"
+    elif [[ -f "$NGINX_SITE_AVAILABLE" ]] && \
+      grep -Fxq '# remnanode-installer-managed-xhttp' "$NGINX_SITE_AVAILABLE"; then
+      require_trusted_root_file "$NGINX_SITE_AVAILABLE"
+      XHTTP_TCP_PORT="$(sed -nE 's/^[[:space:]]*grpc_pass 127\.0\.0\.1:([1-9][0-9]{3,4});[[:space:]]*$/\1/p' "$NGINX_SITE_AVAILABLE")"
+    fi
+  fi
   [[ -n "$MANAGE_FIREWALL_EXPLICIT" || -z "${SAVED_MANAGE_FIREWALL:-}" ]] || MANAGE_FIREWALL="$SAVED_MANAGE_FIREWALL"
   [[ -n "$PUBLIC_TCP_PORTS_EXPLICIT" || -z "${SAVED_PUBLIC_TCP_PORTS+x}" ]] || PUBLIC_TCP_PORTS="$SAVED_PUBLIC_TCP_PORTS"
   [[ -n "$PUBLIC_UDP_PORTS_EXPLICIT" || -z "${SAVED_PUBLIC_UDP_PORTS+x}" ]] || PUBLIC_UDP_PORTS="$SAVED_PUBLIC_UDP_PORTS"
@@ -1686,7 +1717,7 @@ print_plan() {
   if bool_true "$ENABLE_XHTTP"; then
     printf '  xHTTP domain:     %s\n' "$XHTTP_DOMAIN"
     printf '  xHTTP path:       %s\n' "$XHTTP_PATH"
-    printf '  xHTTP socket:     %s\n' "$XHTTP_SOCKET"
+    printf '  xHTTP upstream:  %s\n' "${XHTTP_TCP_PORT:+127.0.0.1:}${XHTTP_TCP_PORT:-$XHTTP_SOCKET}"
     printf '  xHTTP transport:  HTTP/2 over TLS (HTTP/3 disabled)\n'
   else
     printf '  xHTTP module:     disabled\n'
@@ -1856,6 +1887,8 @@ managed_units() {
 remnanode-maintenance.timer
 remnanode-xhttp-socket-guard.timer
 remnanode-xhttp-socket-guard.service
+remnanode-cascade-reconcile.timer
+remnanode-cascade-reconcile.service
 remnanode-quic-runtime.service
 remnanode-firewall.service
 remnanode-spamhaus-egress-guard.timer
@@ -1895,6 +1928,7 @@ backup_system_paths() {
     "$NGINX_CONF_D_BOOTSTRAP" \
     "$CERT_DEPLOY_HOOK" "$NGINX_CAPACITY_DROPIN" "$MAINTENANCE_SCRIPT" "$MAINTENANCE_SERVICE" \
     "$MAINTENANCE_TIMER" "$XHTTP_GUARD_SCRIPT" "$XHTTP_GUARD_SERVICE" "$XHTTP_GUARD_TIMER" \
+    "$CASCADE_SCRIPT" "$CASCADE_SERVICE" "$CASCADE_TIMER" \
     "$QUIC_RUNTIME_SCRIPT" "$QUIC_RUNTIME_SERVICE" \
     "$SPAMHAUS_EGRESS_GUARD_SCRIPT" "$SPAMHAUS_EGRESS_GUARD_SERVICE" "$SPAMHAUS_EGRESS_GUARD_TIMER" \
     "$OUTBOUND_SSH_GUARD_SCRIPT" "$OUTBOUND_SSH_GUARD_SERVICE" \
@@ -2123,6 +2157,7 @@ remove_known_current_files_for_rollback() {
     "$NGINX_CONF_D_BOOTSTRAP" \
     "$CERT_DEPLOY_HOOK" "$NGINX_CAPACITY_DROPIN" "$MAINTENANCE_SCRIPT" "$MAINTENANCE_SERVICE" \
     "$MAINTENANCE_TIMER" "$XHTTP_GUARD_SCRIPT" "$XHTTP_GUARD_SERVICE" "$XHTTP_GUARD_TIMER" \
+    "$CASCADE_SCRIPT" "$CASCADE_SERVICE" "$CASCADE_TIMER" \
     "$QUIC_RUNTIME_SCRIPT" "$QUIC_RUNTIME_SERVICE" \
     "$SPAMHAUS_EGRESS_GUARD_SCRIPT" "$SPAMHAUS_EGRESS_GUARD_SERVICE" "$SPAMHAUS_EGRESS_GUARD_TIMER" \
     "$OUTBOUND_SSH_GUARD_SCRIPT" "$OUTBOUND_SSH_GUARD_SERVICE" \
@@ -2360,6 +2395,8 @@ rollback_from_backup() {
   systemctl disable --now remnanode-maintenance.timer >/dev/null 2>&1 || true
   systemctl disable --now remnanode-xhttp-socket-guard.timer >/dev/null 2>&1 || true
   systemctl stop remnanode-xhttp-socket-guard.service >/dev/null 2>&1 || true
+  systemctl disable --now remnanode-cascade-reconcile.timer >/dev/null 2>&1 || true
+  systemctl stop remnanode-cascade-reconcile.service >/dev/null 2>&1 || true
   systemctl disable --now remnanode-quic-runtime.service >/dev/null 2>&1 || true
   systemctl disable --now remnanode-ssh-peers-pull.timer >/dev/null 2>&1 || true
   if (( ROLLBACK_LEGACY_SECURITY == 0 )); then
@@ -4690,6 +4727,7 @@ verify_acme_http_path() (
       "http://$XHTTP_DOMAIN/.well-known/acme-challenge/$(basename "$probe")")" || code=000
     if [[ "$code" == 200 ]] && [[ "$(cat "$body")" == "$token" ]]; then
       log "ACME preflight: Nginx отдаёт проверочный файл HTTP 200 с правильным содержимым."
+      [[ "${1:-}" != local-only ]] || return 0
       # The public path can legitimately be unavailable from inside a NAT.
       # Diagnose it, but do not pretend an internal probe is external validation.
       code="$(curl --noproxy '*' --proto '=http' -sS --connect-timeout 5 --max-time 12 \
@@ -4852,10 +4890,58 @@ copy_tls_pair() {
   ln -sfnT privkey.pem "$TLS_DIR/cert.key"
 }
 
+request_letsencrypt_certificate() {
+  local output="$BACKUP_DIR/certbot-http01.log" attempt=0 rc=0 delay=0
+
+  # Capture only this invocation's output. Certbot's main log is shared with
+  # other certificates and can contain errors from unrelated renewals.
+  install -m 0600 /dev/null "$output"
+  for delay in 0 15 45; do
+    ((attempt+=1))
+    if (( delay > 0 )); then
+      warn "Временный сбой ACME. Следующая попытка $attempt/3 через ${delay} с."
+      sleep "$delay"
+      verify_acme_http_path
+    fi
+    if LC_ALL=C timeout --kill-after=5s 110s certbot "$@" </dev/null >"$output" 2>&1; then
+      cat "$output"
+      return 0
+    else
+      rc=$?
+    fi
+    cat "$output" >&2
+    # Do not retry invalid DNS, a wrong challenge response, or rate limits.
+    if (( attempt == 3 )) || { (( rc != 124 )) && ! grep -Eiq \
+      '^[[:space:]]*Type:[[:space:]]+connection[[:space:]]*$|Error getting validation data|SERVFAIL|urn:ietf:params:acme:error:serverInternal|ConnectionError|ReadTimeout' "$output"; }; then
+      break
+    fi
+  done
+  die "TLS для $XHTTP_DOMAIN не выпущен. Для HTTP-01 нужен доступ извне на TCP/80 к /.well-known/acme-challenge/. Сверьте A/AAAA и firewall провайдера. Вывод Certbot: $output."
+}
+
+request_dns_certificate() {
+  local output="$BACKUP_DIR/certbot-dns01.log"
+  require_trusted_root_file "$CERTBOT_DNS_CREDENTIALS"
+  [[ "$(stat -c '%u:%a' -- "$CERTBOT_DNS_CREDENTIALS")" == 0:600 ]] || \
+    die "Файл $CERTBOT_DNS_CREDENTIALS должен принадлежать root и иметь права 0600."
+  grep -Eq '^[[:space:]]*dns_cloudflare_api_token[[:space:]]*=[[:space:]]*[^[:space:]#]' "$CERTBOT_DNS_CREDENTIALS" && \
+    ! grep -Eq '^[[:space:]]*dns_cloudflare_(email|api_key)[[:space:]]*=' "$CERTBOT_DNS_CREDENTIALS" || \
+    die "В $CERTBOT_DNS_CREDENTIALS нужен ограниченный Cloudflare API Token."
+  apt_retry install -y --no-install-recommends python3-certbot-dns-cloudflare
+  install -m 0600 /dev/null "$output"
+  if ! LC_ALL=C timeout --kill-after=5s 180s certbot "$@" --dns-cloudflare \
+      --dns-cloudflare-credentials "$CERTBOT_DNS_CREDENTIALS" \
+      --dns-cloudflare-propagation-seconds 60 </dev/null >"$output" 2>&1; then
+    die "Не удалось выпустить TLS для $XHTTP_DOMAIN через DNS-01. Проверьте права токена на DNS зоны и журнал $output."
+  fi
+  log "Let's Encrypt: сертификат для $XHTTP_DOMAIN выпущен через DNS-01."
+}
+
 obtain_or_copy_certificate() {
   local le_dir=""
   local -a email_args=()
   local -a renewal_args=(--keep-until-expiring)
+  local -a certbot_args=()
 
   if [[ -n "$TLS_CERT_FILE" || -n "$TLS_KEY_FILE" ]]; then
     [[ -n "$TLS_CERT_FILE" && -n "$TLS_KEY_FILE" ]] || die "Нужно задать и TLS_CERT_FILE, и TLS_KEY_FILE."
@@ -4888,11 +4974,16 @@ obtain_or_copy_certificate() {
     renewal_args=(--force-renewal)
   fi
   log "Получаю Let's Encrypt certificate для $XHTTP_DOMAIN"
-  verify_acme_http_path
-  certbot certonly --webroot -w "$NGINX_ACME_ROOT" -d "$XHTTP_DOMAIN" \
+  certbot_args=(certonly -d "$XHTTP_DOMAIN" \
     --cert-name "$XHTTP_DOMAIN" --non-interactive --agree-tos \
     --key-type ecdsa --elliptic-curve secp256r1 \
-    "${renewal_args[@]}" "${email_args[@]}"
+    "${renewal_args[@]}" "${email_args[@]}")
+  if [[ -e "$CERTBOT_DNS_CREDENTIALS" || -L "$CERTBOT_DNS_CREDENTIALS" ]]; then
+    request_dns_certificate "${certbot_args[@]}"
+  else
+    verify_acme_http_path
+    request_letsencrypt_certificate "${certbot_args[@]}" --webroot -w "$NGINX_ACME_ROOT"
+  fi
   le_dir="/etc/letsencrypt/live/$XHTTP_DOMAIN"
   tls_pair_usable_for_domain "$le_dir/fullchain.pem" "$le_dir/privkey.pem" "$XHTTP_DOMAIN" || \
     die "Certbot завершился, но не создал пригодный certificate для $XHTTP_DOMAIN."
@@ -5173,6 +5264,8 @@ render_nginx_xhttp_site() {
   local https_listeners=""
   local grpc_socket_keepalive=""
   local nginx_version=""
+  local upstream="unix:$XHTTP_SOCKET"
+  [[ -z "$XHTTP_TCP_PORT" ]] || upstream="127.0.0.1:$XHTTP_TCP_PORT"
   if [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]] && [[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" == "0" ]]; then
     ipv6_http="    listen [::]:80;"
     enable_ipv6=1
@@ -5244,7 +5337,7 @@ $grpc_socket_keepalive
         grpc_set_header X-Real-IP \$remote_addr;
         grpc_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         grpc_set_header X-Forwarded-Proto https;
-        grpc_pass unix:$XHTTP_SOCKET;
+        grpc_pass $upstream;
     }
 
     location / {
@@ -5506,7 +5599,11 @@ configure_xhttp_module() {
     write_nginx_masked_bbr_site
   fi
   verify_running_nginx
-  verify_acme_http_path
+  if [[ -e "$CERTBOT_DNS_CREDENTIALS" || -L "$CERTBOT_DNS_CREDENTIALS" ]]; then
+    verify_acme_http_path local-only
+  else
+    verify_acme_http_path
+  fi
   release_nginx_lock
 }
 
@@ -5532,8 +5629,7 @@ configure_xhttp_socket_guard() {
 set -Eeuo pipefail
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-SOCKET_PATH='$XHTTP_SOCKET'
-LOCK_PATH="\${SOCKET_PATH}.lock"
+PRIMARY_SOCKET='$XHTTP_SOCKET'
 INSTALLER_LOCK_PATH='$LOCK_FILE'
 RESTART_MARKER='$XHTTP_GUARD_MARKER'
 RESTART_COOLDOWN_SECONDS=300
@@ -5545,6 +5641,9 @@ if [[ "\${REMNANODE_GUARD_INSTALLER_CONTEXT:-0}" != "1" ]]; then
   flock -n 8 || exit 0
 fi
 
+recover_socket() (
+local SOCKET_PATH="\$1"
+local LOCK_PATH="\${SOCKET_PATH}.lock"
 [[ -e "\$SOCKET_PATH" || -L "\$SOCKET_PATH" ]] || exit 0
 
 # Healthy fast path: avoid starting Python on every timer tick. This check can
@@ -5584,15 +5683,13 @@ except OSError as exc:
 
 try:
     opened = os.fstat(fd)
-    if not stat.S_ISREG(opened.st_mode):
-        print(f"Xray lock is not a regular file: {lock_path}", file=sys.stderr)
+    if not stat.S_ISREG(opened.st_mode) or opened.st_uid != 0 or opened.st_nlink != 1:
+        print(f"unsafe Xray lock type, owner or link count: {lock_path}", file=sys.stderr)
         raise SystemExit(2)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise SystemExit(0)
-    os.fchown(fd, 0, 0)
-    os.fchmod(fd, 0o600)
     try:
         linked = os.lstat(lock_path)
     except FileNotFoundError:
@@ -5767,6 +5864,32 @@ case "\$guard_result" in
     exit 0
     ;;
 esac
+)
+
+# Other installed profiles can have their own Xray socket in the shared mount.
+# Extend recovery only to Xray-named sockets with the matching Xray lock file.
+# The cleanup check still holds that lock and verifies inode and kernel state.
+shopt -s nullglob
+result=0
+socket_dir="\${PRIMARY_SOCKET%/*}"
+for candidate in "\$PRIMARY_SOCKET" "\$socket_dir"/xrxh-*.socket "\$socket_dir"/xrxh-*.sock; do
+  if [[ "\$candidate" == "\$PRIMARY_SOCKET" ]]; then
+    [[ "\${primary_seen:-0}" == 0 ]] || continue
+    primary_seen=1
+  else
+    [[ -S "\$candidate" && -f "\$candidate.lock" && ! -L "\$candidate.lock" ]] || continue
+  fi
+  if recover_socket "\$candidate"; then
+    continue
+  else
+    rc=\$?
+  fi
+  case "\$rc" in
+    10) [[ "\$result" != 0 ]] || result=10 ;;
+    *) result=1 ;;
+  esac
+done
+exit "\$result"
 EOF
 
   cat >"$tmp_service" <<EOF
@@ -5833,6 +5956,43 @@ start_xhttp_socket_guard() {
   systemctl start remnanode-xhttp-socket-guard.timer
   systemctl is-active --quiet remnanode-xhttp-socket-guard.timer || \
     die "Таймер безопасного восстановления xHTTP socket не запустился."
+}
+
+configure_cascade_reconcile() {
+  [[ -e "$CASCADE_CONFIG" || -L "$CASCADE_CONFIG" ]] || return 0
+  require_trusted_root_file "$CASCADE_CONFIG"
+  install_verified_python_module remnanode-cascade-reconcile "$CASCADE_SCRIPT" \
+    '199a5688d98358f34ff89636578d979ba94a27724a2fbdc11cd08d29ec4b0bd6'
+  cat >"$CASCADE_SERVICE" <<EOF
+[Unit]
+Description=Restore configured RemnaNode cascade endpoint and policy routes
+ConditionPathExists=$CASCADE_CONFIG
+Wants=network-online.target
+After=network-online.target aeza-cascade-network.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/flock -n -E 0 $LOCK_FILE $CASCADE_SCRIPT
+TimeoutStartSec=90
+EOF
+  cat >"$CASCADE_TIMER" <<'EOF'
+[Unit]
+Description=Recheck the configured RemnaNode cascade every minute
+
+[Timer]
+OnBootSec=20s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=remnanode-cascade-reconcile.service
+
+[Install]
+WantedBy=timers.target
+EOF
+  chmod 0644 "$CASCADE_SERVICE" "$CASCADE_TIMER"
+  systemctl daemon-reload
+  systemctl enable --now remnanode-cascade-reconcile.timer >/dev/null
+  systemctl is-active --quiet remnanode-cascade-reconcile.timer || \
+    die "Таймер восстановления каскада не запустился."
 }
 
 refresh_dns_reflection_guard_runtime() {
@@ -6334,7 +6494,7 @@ print("hysteria-only" if p.get("hysteria",0)>0 and p.get("xhttp",0)==0 else "mix
     xhttp_ready=1
     hysteria_ready=1
     if bool_true "$check_xhttp"; then
-      [[ -S "$XHTTP_SOCKET" ]] || xhttp_ready=0
+      xhttp_upstream_ready || xhttp_ready=0
       ss -H -ltn 'sport = :443' 2>/dev/null | grep . >/dev/null || xhttp_ready=0
     fi
     if bool_true "$check_hysteria"; then
@@ -6353,15 +6513,15 @@ print("hysteria-only" if p.get("hysteria",0)>0 and p.get("xhttp",0)==0 else "mix
     verify_local_tls_h2_alpn || die "Локальная TLS-проверка Nginx не согласовала HTTP/2 ALPN."
   fi
   if bool_true "$check_xhttp"; then
-    if [[ ! -S "$XHTTP_SOCKET" ]]; then
-      profile_not_ready "Нет $XHTTP_SOCKET: назначьте ноде профиль STABLE-IN-443 с listen=$XHTTP_SOCKET и path=$XHTTP_PATH."
+    if ! xhttp_upstream_ready; then
+      profile_not_ready "Нет ожидаемого xHTTP listener ${XHTTP_TCP_PORT:+127.0.0.1:}${XHTTP_TCP_PORT:-$XHTTP_SOCKET}; проверьте listen, port и path=$XHTTP_PATH в панели."
     else
-      if id www-data >/dev/null 2>&1 && \
+      if [[ -z "$XHTTP_TCP_PORT" ]] && id www-data >/dev/null 2>&1 && \
          ! runuser -u www-data -- test -w "$XHTTP_SOCKET"; then
         profile_not_ready "Nginx worker www-data не имеет доступа к xHTTP socket $XHTTP_SOCKET."
       fi
       verify_local_xhttp_h2_edge || \
-        profile_not_ready "Локальный Nginx→xHTTP socket self-test не получил ожидаемый HTTP 400 на $XHTTP_PATH."
+        profile_not_ready "Локальный Nginx→xHTTP self-test не получил ожидаемый HTTP 400 на $XHTTP_PATH."
     fi
   fi
 
@@ -6602,6 +6762,7 @@ write_state() {
     printf 'SAVED_MASKED_BBR_DOMAIN=%q\n' "$MASKED_BBR_DOMAIN"
     printf 'SAVED_XHTTP_PATH=%q\n' "$XHTTP_PATH"
     printf 'SAVED_XHTTP_SOCKET=%q\n' "$XHTTP_SOCKET"
+    printf 'SAVED_XHTTP_TCP_PORT=%q\n' "$XHTTP_TCP_PORT"
     printf 'SAVED_MANAGE_FIREWALL=%q\n' "$MANAGE_FIREWALL"
     printf 'SAVED_PUBLIC_TCP_PORTS=%q\n' "$PUBLIC_TCP_PORTS"
     printf 'SAVED_PUBLIC_UDP_PORTS=%q\n' "$PUBLIC_UDP_PORTS"
@@ -6690,7 +6851,11 @@ print_profile_contract() {
     printf '  Merge contract: %s (root only; содержит Salamander password)\n' "$MASKED_BBR_CONTRACT_FILE"
   fi
   if bool_true "$ENABLE_XHTTP"; then
-    printf '  STABLE-IN-443: VLESS/xHTTP, listen=%s,0666, path=%s\n' "$XHTTP_SOCKET" "$XHTTP_PATH"
+    if [[ -n "$XHTTP_TCP_PORT" ]]; then
+      printf '  STABLE-IN-443: VLESS/xHTTP, listen=127.0.0.1, port=%s, path=%s\n' "$XHTTP_TCP_PORT" "$XHTTP_PATH"
+    else
+      printf '  STABLE-IN-443: VLESS/xHTTP, listen=%s,0666, path=%s\n' "$XHTTP_SOCKET" "$XHTTP_PATH"
+    fi
     printf '  xHTTP edge:    TCP/443 TLS + HTTP/2 через Nginx; HTTP/3 на Nginx отключён\n'
     printf '  HTTPS cover:   %s; HTTP 301, TLS 1.2/1.3, HSTS, собственная 404\n' "$COVER_ROOT"
   fi
@@ -6800,8 +6965,8 @@ PY
   if command -v ss >/dev/null 2>&1; then
     printf 'Control port:    %s\n' "$(ss -H -ltn "sport = :${NODE_PORT:-2222}" 2>/dev/null | grep . >/dev/null && echo listening || echo not-listening)"
   fi
-  if [[ -n "${XHTTP_SOCKET:-}" ]]; then
-    printf 'xHTTP socket:    %s\n' "$([[ -S "$XHTTP_SOCKET" ]] && echo present || echo absent)"
+  if bool_true "$ENABLE_XHTTP"; then
+    printf 'xHTTP upstream:  %s\n' "$(xhttp_upstream_ready && echo ready || echo absent)"
   fi
   if command -v ss >/dev/null 2>&1; then
     printf 'Hysteria UDP:    %s\n' "$(udp_port_listening "${HYSTERIA_PORT:-443}" && echo listening || echo not-listening)"
@@ -6903,6 +7068,7 @@ run_install() {
   verify_ssh_protection
   cleanup_legacy_bittorrent_runtime
   refresh_dns_reflection_guard_runtime
+  configure_cascade_reconcile
   write_state
   restore_security_timers_if_legacy
   record_legacy_reboot_requirement

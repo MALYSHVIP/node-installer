@@ -96,6 +96,101 @@ run_install
     def test_syntax(self):
         subprocess.run([BASH, "-n", str(SCRIPT)], check=True)
 
+    def test_acme_retries_a_transient_validation_error(self):
+        self.shell("""
+BACKUP_DIR="$T"
+XHTTP_DOMAIN=node.example.com
+timeout() {
+  [[ "$1" == --kill-after=5s && "$2" == 110s && "$3" == certbot ]]
+  printf 'attempt\\n' >>"$T/attempts"
+  if (( $(wc -l <"$T/attempts") == 1 )); then
+    printf 'Type: connection\\nDetail: Error getting validation data\\n' >&2
+    return 1
+  fi
+  echo 'certificate ready'
+}
+verify_acme_http_path() { printf 'check\\n' >>"$T/checks"; }
+request_letsencrypt_certificate certonly --webroot
+(( $(wc -l <"$T/attempts") == 2 && $(wc -l <"$T/checks") == 1 ))
+grep -qx 'certificate ready' "$T/certbot-http01.log"
+""")
+
+    def test_acme_does_not_retry_wrong_challenge_content(self):
+        result = self.shell("""
+BACKUP_DIR="$T"
+XHTTP_DOMAIN=node.example.com
+timeout() {
+  printf 'attempt\\n' >>"$T/attempts"
+  printf 'Type: unauthorized\\nDetail: Invalid response\\n' >&2
+  return 1
+}
+verify_acme_http_path() { return 90; }
+request_letsencrypt_certificate certonly --webroot
+""", ok=False)
+        self.assertIn('TLS для node.example.com не выпущен', result.stderr)
+        self.assertEqual((self.root / 'attempts').read_text(), 'attempt\n')
+
+    def test_xhttp_tcp_requires_a_loopback_listener(self):
+        self.shell("""
+XHTTP_DOMAIN=node.example.com
+XHTTP_TCP_PORT=18443
+validate_xhttp
+ss() { printf 'LISTEN 0 128 127.0.0.1:18443 0.0.0.0:*\\n'; }
+xhttp_upstream_ready
+ss() { printf 'LISTEN 0 128 0.0.0.0:18443 0.0.0.0:*\\n'; }
+if xhttp_upstream_ready; then exit 90; fi
+nginx() { echo 'nginx version: nginx/1.28.3' >&2; }
+render_nginx_xhttp_site >"$T/site"
+grep -Fq 'grpc_pass 127.0.0.1:18443;' "$T/site"
+""")
+
+    @unittest.skipUnless(os.getuid() == 0 and Path('/proc/net/unix').is_file(), 'requires root on Linux')
+    def test_xhttp_recovery_cleans_only_stale_xray_sockets(self):
+        self.shell("""
+ENABLE_XHTTP=1
+XHTTP_SOCKET="$T/primary.socket"
+XHTTP_GUARD_SCRIPT="$T/guard.sh"
+XHTTP_GUARD_SERVICE="$T/guard.service"
+XHTTP_GUARD_TIMER="$T/guard.timer"
+XHTTP_GUARD_MARKER="$T/guard.marker"
+LOCK_FILE="$T/installer.lock"
+systemctl() { :; }
+python3 - "$T" <<'PY' &
+from pathlib import Path
+import socket
+import sys
+import time
+
+root = Path(sys.argv[1])
+for name in ('primary.socket', 'xrxh-uk3.socket', 'xrxh-no-lock.socket', 'other.socket'):
+    path = root / name
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(path))
+    if name != 'xrxh-no-lock.socket':
+        path.with_suffix('.socket.lock').touch()
+with socket.socket(socket.AF_UNIX) as server:
+    path = root / 'xrxh-live.socket'
+    server.bind(str(path))
+    path.with_suffix('.socket.lock').touch()
+    server.listen(1)
+    (root / 'ready').touch()
+    until = time.monotonic() + 8
+    while not (root / 'done').exists() and time.monotonic() < until:
+        time.sleep(0.03)
+PY
+listener=$!
+for attempt in {1..100}; do
+  [[ ! -e "$T/ready" ]] || break
+  command sleep 0.02
+done
+[[ -e "$T/ready" ]]
+configure_xhttp_socket_guard
+[[ ! -e "$T/primary.socket" && ! -e "$T/xrxh-uk3.socket" ]]
+[[ -S "$T/xrxh-live.socket" && -S "$T/xrxh-no-lock.socket" && -S "$T/other.socket" ]]
+touch "$T/done"
+wait "$listener"
+""")
+
     def test_nginx_security_versions(self):
         self.shell("""
 nginx_version_is_fixed ubuntu:noble 1.24.0-2ubuntu7.20
