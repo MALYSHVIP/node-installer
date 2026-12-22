@@ -6,19 +6,26 @@ const path = require('node:path');
 const CONFIG_PATH = '/internal/get-config';
 const NODE_MAIN = '/opt/app/dist/main.js';
 const RULE_TAG = 'TOKERVPN-IP-CHECKS-BLOCK';
-const IPIFY = 'full:api.ipify.org';
+const LEGACY_DNS_DOMAIN = 'full:api.ipify.org';
 const DOMAINS = [
   'full:ipv4-internet.yandex.net', 'full:ipv6-internet.yandex.net',
-  'full:ifconfig.me', IPIFY, 'full:checkip.amazonaws.com',
+  'full:ifconfig.me', LEGACY_DNS_DOMAIN, 'full:checkip.amazonaws.com',
   'full:ip.mail.ru', 'full:trace-flow.ru',
+  'full:tracker-api.vk-analytics.ru', 'full:sdk-api.apptracer.ru',
 ];
+const DNS_ALIASES = new Set(DOMAINS.flatMap(domain => [domain, domain.slice('full:'.length)]));
 const PROXY_PROTOCOLS = new Set([
   'vless', 'vmess', 'trojan', 'hysteria', 'shadowsocks', 'socks', 'wireguard',
 ]);
 
-function isIpifyDnsRule(rule) {
-  return rule?.action === 'return' && rule.rCode === 3 && rule.qType == null
-    && rule.domain?.length === 1 && rule.domain[0] === IPIFY;
+function isManagedDnsRule(rule) {
+  if (rule?.action !== 'return' || rule.rCode !== 3
+    || Object.keys(rule).some(key => !['action', 'rCode', 'domain'].includes(key))) {
+    return false;
+  }
+  const domains = rule.domain;
+  return (domains?.length === 1 && domains[0] === LEGACY_DNS_DOMAIN)
+    || (domains?.length === DOMAINS.length && DOMAINS.every(domain => domains.includes(domain)));
 }
 
 function withIpCheckPolicy(config) {
@@ -33,11 +40,13 @@ function withIpCheckPolicy(config) {
 
   const hosts = { ...config.dns?.hosts };
   for (const name of Object.keys(hosts)) {
-    if (['api.ipify.org', IPIFY].includes(name.toLowerCase().replace(/\.$/, ''))) {
+    if (DNS_ALIASES.has(name.toLowerCase().replace(/\.$/, ''))) {
       delete hosts[name];
     }
   }
-  hosts[IPIFY] = '#3';
+  for (const domain of DOMAINS) {
+    hosts[domain] = '#3';
+  }
 
   const outbounds = config.outbounds.map(outbound => {
     const settings = outbound.settings ?? {};
@@ -49,8 +58,8 @@ function withIpCheckPolicy(config) {
       settings: {
         ...settings,
         rules: [
-          { domain: [IPIFY], action: 'return', rCode: 3 },
-          ...(settings.rules ?? []).filter(rule => !isIpifyDnsRule(rule)),
+          { domain: DOMAINS, action: 'return', rCode: 3 },
+          ...(settings.rules ?? []).filter(rule => !isManagedDnsRule(rule)),
         ],
       },
     };

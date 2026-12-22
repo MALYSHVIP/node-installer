@@ -8,6 +8,7 @@ const { withIpCheckPolicy, installConfigPolicy } = require('../bin/tokervpn-ip-c
 
 const presetRule = { type: 'field', inboundTag: ['REMNAWAVE_INBOUND_API'], outboundTag: 'REMNAWAVE_API' };
 const localDnsRule = { domain: ['full:safe.example'], action: 'direct' };
+const legacyDnsRule = { domain: ['full:api.ipify.org'], action: 'return', rCode: 3 };
 const profile = {
   inbounds: [
     { tag: 'REMNAWAVE_INBOUND_API', protocol: 'dokodemo-door' },
@@ -16,10 +17,10 @@ const profile = {
   ],
   outbounds: [
     { tag: 'DIRECT', protocol: 'freedom' },
-    { tag: 'EXISTING-DNS', protocol: 'dns', settings: { rules: [localDnsRule] } },
+    { tag: 'EXISTING-DNS', protocol: 'dns', settings: { rules: [legacyDnsRule, localDnsRule] } },
   ],
   routing: { domainStrategy: 'AsIs', rules: [presetRule, { type: 'field', port: '443', outboundTag: 'DIRECT' }] },
-  dns: { servers: ['127.0.0.1'], hosts: { 'safe.example': '192.0.2.9' } },
+  dns: { servers: ['127.0.0.1'], hosts: { 'safe.example': '192.0.2.9', 'TRACKER-API.VK-ANALYTICS.RU.': '192.0.2.10' } },
   stats: {},
 };
 
@@ -29,19 +30,24 @@ test('preserves panel services and updates only the relevant DNS and routing rul
   const rule = filtered.routing.rules[1];
   assert.equal(rule.ruleTag, 'TOKERVPN-IP-CHECKS-BLOCK');
   assert.deepEqual(rule.inboundTag, ['first', 'second']);
-  assert.equal(rule.domain.length, 7);
+  assert.equal(rule.domain.length, 9);
   assert.ok(rule.domain.includes('full:api.ipify.org'));
+  assert.ok(rule.domain.includes('full:tracker-api.vk-analytics.ru'));
+  assert.ok(rule.domain.includes('full:sdk-api.apptracer.ru'));
   assert.ok(!rule.domain.includes('full:www.gosuslugi.ru'));
+  assert.ok(!rule.domain.includes('full:mobileproxy.passport.yandex.net'));
+  assert.ok(!rule.domain.includes('full:relay-api.eu.2gis.com'));
   assert.deepEqual(filtered.inbounds[1].settings, profile.inbounds[1].settings);
   assert.equal(filtered.inbounds[1].sniffing.routeOnly, true);
   assert.equal(filtered.inbounds[2], profile.inbounds[2]);
-  assert.deepEqual(filtered.dns.hosts, { 'safe.example': '192.0.2.9', 'full:api.ipify.org': '#3' });
+  const blockedHosts = Object.fromEntries(rule.domain.map(domain => [domain, '#3']));
+  assert.deepEqual(filtered.dns.hosts, { 'safe.example': '192.0.2.9', ...blockedHosts });
   assert.deepEqual(filtered.dns.servers, profile.dns.servers);
   assert.deepEqual(filtered.routing.rules.filter((_, index) => index !== 1), profile.routing.rules);
   assert.deepEqual(filtered.outbounds[0], profile.outbounds[0]);
   assert.deepEqual(filtered.outbounds[2], { protocol: 'blackhole', tag: rule.outboundTag });
   assert.deepEqual(filtered.outbounds[1].settings.rules, [
-    { domain: ['full:api.ipify.org'], action: 'return', rCode: 3 }, localDnsRule,
+    { domain: rule.domain, action: 'return', rCode: 3 }, localDnsRule,
   ]);
   assert.deepEqual(withIpCheckPolicy(filtered), filtered);
   assert.deepEqual(profile, baseline);

@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.15"
+INSTALLER_VERSION="4.1.16"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -36,7 +36,7 @@ NODE_ROOT="/opt/remnanode"
 COMPOSE_FILE="$NODE_ROOT/docker-compose.yml"
 ENV_FILE="$NODE_ROOT/.env"
 IP_CHECKS_MODULE="tokervpn-ip-checks.cjs"
-IP_CHECKS_SHA256="8e656731558f62cc418464f9fb382adbeecfd0f3bcc21f02f1e1d51ce758f25e"
+IP_CHECKS_SHA256="912d52cff3c8ebc46811bc220665d761ebc148e9a3693ffc382e09eb3b2e0225"
 IP_CHECKS_CONTAINER_FILE="/opt/app/tokervpn-ip-checks.cjs"
 TLS_DIR="/etc/remnanode/tls"
 LOG_DIR="/var/log/remnanode"
@@ -6620,6 +6620,7 @@ try:
                 'ipv4-internet.yandex.net', 'ipv6-internet.yandex.net',
                 'ifconfig.me', 'api.ipify.org', 'checkip.amazonaws.com',
                 'ip.mail.ru', 'trace-flow.ru',
+                'tracker-api.vk-analytics.ru', 'sdk-api.apptracer.ru',
             )}
             protocols = {'vless', 'vmess', 'trojan', 'hysteria', 'shadowsocks', 'socks', 'wireguard'}
             inbounds = {item['tag'] for item in config.get('inbounds', [])
@@ -6635,7 +6636,7 @@ try:
             applied = (rule.get('outboundTag') in blackholes
                        and inbounds <= set(rule.get('inboundTag', []))
                        and domains <= set(rule.get('domain', []))
-                       and hosts.get('full:api.ipify.org') == '#3')
+                       and all(hosts.get(domain) == '#3' for domain in domains))
             print('active' if applied else 'missing')
             raise SystemExit(0)
         if len(sys.argv) > 1 and sys.argv[1] == 'transports':
