@@ -130,10 +130,41 @@ request_letsencrypt_certificate certonly --webroot
         self.assertIn('TLS для node.example.com не выпущен', result.stderr)
         self.assertEqual((self.root / 'attempts').read_text(), 'attempt\n')
 
+    def test_unconfigured_node_stays_offline_and_preserves_receiver(self):
+        self.shell("""
+MONITOR_SITE="$T/no-settings"
+SSH_PEERS_FILE="$T/no-peers"
+SSH_PEERS_PULL_SCRIPT="$T/old-receiver"
+SSH_PEERS_SCRIPT="$T/applier"
+NODE_ROOT="$T"
+read_monitor_site
+[[ "$MONITOR_READY" == 0 && -z "$MONITOR_ADMIN_IP" ]]
+install_verified_python_module() { echo "$1" >>"$T/modules"; }
+timeout() { exit 33; }
+touch "$SSH_PEERS_PULL_SCRIPT"
+install_ssh_peers_pull_module
+! grep -qx remnanode-ssh-peers-pull "$T/modules"
+rm "$SSH_PEERS_PULL_SCRIPT"
+install_ssh_peers_pull_module
+[[ "$(grep -cx remnanode-ssh-peers-pull "$T/modules")" == 1 ]]
+STANDARD_INSTALL=1
+tokervpn_ip_checks_enabled
+""")
+
+    def test_monitor_settings_are_not_sourced(self):
+        self.shell("""
+MONITOR_SITE="$T/site"
+require_trusted_root_file() { :; }
+printf '%s\\n' 'monitor.example.com' '$(touch "$T/leak")' 'invalid' > "$MONITOR_SITE"
+chmod 0600 "$MONITOR_SITE"
+read_monitor_site
+""", ok=False)
+        self.assertFalse((self.root / 'leak').exists())
+
     def test_fail2ban_reload_waits_for_the_control_socket(self):
         self.shell("""
 SSH_JAIL="$T/ssh.local"
-PANEL_IPS=192.0.2.1
+PANEL_IPS=192.0.2.10
 sshd() { printf 'port 22\\n'; }
 apt_retry() { :; }
 systemctl() { :; }
@@ -263,7 +294,7 @@ harden_nginx_defaults
 
     def test_standard_install_does_not_override_advanced_or_maintenance(self):
         self.shell("""
-PANEL_IPS_INPUT=192.0.2.1
+PANEL_IPS_INPUT=192.0.2.10
 standard_install_requested
 ( parse_args --dry-run; standard_install_requested )
 for mode in update repair; do
@@ -278,7 +309,7 @@ done
 
     def test_standard_invalid_domain_blank_key_and_early_failure(self):
         result = self.shell("""
-PANEL_IPS_INPUT=192.0.2.1
+PANEL_IPS_INPUT=192.0.2.10
 load_saved_state() { :; }
 validate_existing_compose_overrides() { :; }
 create_backup() { echo UNEXPECTED_BACKUP >&2; }
@@ -304,7 +335,7 @@ run_install
 for mode in update repair; do
   (
     MODE="$mode"
-    PANEL_IPS_INPUT=192.0.2.1
+    PANEL_IPS_INPUT=192.0.2.10
     load_saved_state() {
       ENABLE_XHTTP=1
       ENABLE_MASKED_BBR=0

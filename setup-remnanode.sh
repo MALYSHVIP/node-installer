@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.17"
+INSTALLER_VERSION="4.1.18"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -82,6 +82,9 @@ SSH_PEERS_PULL_TIMER="/etc/systemd/system/remnanode-ssh-peers-pull.timer"
 SSH_PEERS_PUBLIC_KEY="/etc/remnanode/ssh-peers-signing.pub"
 SSH_PEERS_TOKEN="/etc/remnanode/ssh-peers-token"
 SSH_PEERS_NODE_IP="/etc/remnanode/ssh-peers-node-ip"
+MONITOR_SITE="/etc/remnanode-monitor.conf"
+MONITOR_READY=0
+MONITOR_ADMIN_IP=""
 DNS_REFLECTION_GUARD_SCRIPT="/usr/local/sbin/remnanode-dns-reflection-guard.sh"
 DNS_REFLECTION_GUARD_SERVICE="/etc/systemd/system/remnanode-dns-reflection-guard.service"
 BITTORRENT_GUARD_SCRIPT="/usr/local/sbin/vpn-torrent-guard.sh"
@@ -528,7 +531,7 @@ Secrets:
   После ввода начнётся установка с перезапуском ноды. Для проверки есть --dry-run.
 
 Examples (run on the NODE, not the master-panel):
-  sudo bash setup-remnanode.sh install --panel-ip 192.0.2.1
+  sudo bash setup-remnanode.sh install --panel-ip 192.0.2.10
   sudo bash setup-remnanode.sh update --dry-run
   sudo bash setup-remnanode.sh update --yes
   sudo bash setup-remnanode.sh status
@@ -4356,6 +4359,36 @@ EOF
   systemctl enable --now tokervpn-port-47800-guard.service tokervpn-port-47800-guard.timer
 }
 
+read_monitor_site() {
+  local -a lines=()
+  local digest=""
+  MONITOR_READY=0
+  MONITOR_ADMIN_IP=""
+  [[ -e "$MONITOR_SITE" || -L "$MONITOR_SITE" ]] || return 0
+  require_trusted_root_file "$MONITOR_SITE"
+  [[ "$(stat -c %a "$MONITOR_SITE")" == 600 && "$(stat -c %s "$MONITOR_SITE")" -le 1024 ]] ||
+    die "Для настроек мониторинга требуются права 0600 и размер не больше 1024 байт."
+  mapfile -t lines < "$MONITOR_SITE"
+  [[ ${#lines[@]} == 3 && "$(wc -l < "$MONITOR_SITE")" -eq 3 ]] &&
+    cmp -s -- "$MONITOR_SITE" <(printf '%s\n' "${lines[@]}") ||
+    die "Ожидаются три строки настроек мониторинга."
+  validate_domain "${lines[0]}" && [[ "${lines[0]##*.}" =~ ^[a-z]+$ ]] ||
+    die "Некорректный адрес мониторинга."
+  if [[ "${lines[1]}" != - ]]; then
+    python3 -I -c 'import ipaddress,sys; sys.exit(not ipaddress.IPv4Address(sys.stdin.read()).is_global)' \
+      < <(printf %s "${lines[1]}") 2>/dev/null || die "Некорректный IP мониторинга."
+    MONITOR_ADMIN_IP="${lines[1]}"
+  fi
+  digest="$(printf '%s\n' '-----BEGIN PUBLIC KEY-----' "${lines[2]}" '-----END PUBLIC KEY-----' | sha256sum | awk '{print $1}')"
+  [[ "$digest" == '0e2d38540c5c693a8ce4d2c5a39bafa8089c5b06d03caa309a1e4a250660cba9' ]] || die "Неверный открытый ключ мониторинга."
+  if [[ -e "$SSH_PEERS_PUBLIC_KEY" || -L "$SSH_PEERS_PUBLIC_KEY" ]]; then
+    require_trusted_root_file "$SSH_PEERS_PUBLIC_KEY"
+    [[ "$(sha256sum "$SSH_PEERS_PUBLIC_KEY" | awk '{print $1}')" == "$digest" ]] ||
+      die "Установленный ключ мониторинга не совпадает."
+  fi
+  MONITOR_READY=1
+}
+
 configure_ssh_protection() {
   command -v sshd >/dev/null 2>&1 || return 0
   local ports="" trusted=""
@@ -4384,7 +4417,7 @@ port = $ports
 findtime = 600
 maxretry = 5
 bantime = 3600
-ignoreip = 127.0.0.1/8 ::1 192.0.2.30 $trusted
+ignoreip = 127.0.0.1/8 ::1 $trusted${MONITOR_ADMIN_IP:+ $MONITOR_ADMIN_IP}
 banaction = iptables-multiport
 EOF
     chmod 0644 "$SSH_JAIL"
@@ -4421,13 +4454,20 @@ disable_unused_sctp() {
 install_ssh_peers_pull_module() {
   install_verified_python_module monitor_peer_networks.py "$SSH_PEERS_NETWORKS_SCRIPT" 'eb6a1f99642ce06de8a6a187e105377f64148ce491551062acb46a71ea0127d6'
   install_verified_python_module remnanode-ssh-peers "$SSH_PEERS_SCRIPT" 'df8ecdf40758914fe220f443f784fdce0fc4a2a1d9fc1c143a1d931ac0246fc7'
-  install_verified_python_module remnanode-ssh-peers-pull "$SSH_PEERS_PULL_SCRIPT" 'b5019b4adfd71b95948aff1f9f8e2f896c2884e792719d40a7bac6e675226ab1'
+  # Never replace a provisioned agent with an unconfigured one.
+  if [[ "$MONITOR_READY" == 1 || ! -e "$SSH_PEERS_PULL_SCRIPT" ]]; then
+    install_verified_python_module remnanode-ssh-peers-pull "$SSH_PEERS_PULL_SCRIPT" 'f986a0d5c19c9dc82b08d7e121656d18b3cb3c3f92258d5fe4822d8acccd4810'
+  fi
   # Rebuild hooks/exemptions immediately after guard replacement. The current
   # signed generation may already be applied, so a timer tick alone is insufficient.
   if [[ -f "$SSH_PEERS_FILE" ]]; then
     require_trusted_root_file "$SSH_PEERS_FILE"
     "$SSH_PEERS_SCRIPT" install-hooks
     log "Сохраненный список разрешенных SSH-IP восстановлен."
+  fi
+  if [[ "$MONITOR_READY" != 1 ]]; then
+    warn "Нет локальных настроек мониторинга. Действующий агент и разрешения сохранены. Для новой ноды передайте файл настроек и выполните remnanode-ssh-peers-pull activate."
+    return 0
   fi
   log "Подключаю мониторинг по HTTPS с проверкой сертификата ноды."
   if printf '%s' "$SECRET_VALUE" | timeout 120 "$SSH_PEERS_PULL_SCRIPT" enroll; then
@@ -6344,7 +6384,8 @@ verify_core_revocation_guard_runtime() {
 }
 
 tokervpn_ip_checks_enabled() {
-  [[ " $PANEL_IPS " == *' 192.0.2.1 '* || " $PANEL_IPS " == *' 192.0.2.1/32 '* ]]
+  # Use the installation mode and the local policy instead of an operator IP.
+  [[ "$MONITOR_READY" == 1 || "$STANDARD_INSTALL" == 1 || -f "$NODE_ROOT/$IP_CHECKS_MODULE" ]]
 }
 
 render_node_files() {
@@ -7180,6 +7221,7 @@ select_rollback_backup() {
 }
 
 run_install() {
+  [[ ! -e /etc/monitor-ssh-peers/master-mode ]] || die "На мастер-панели используется отдельный агент."
   collect_inputs
   if command -v python3 >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
     validate_panel_ips_strict
@@ -7208,6 +7250,7 @@ run_install() {
   trap '' TTIN TTOU
   create_backup
   install_base_packages
+  read_monitor_site
   configure_ssh_protection
   disable_unused_sctp
   install_port_guard

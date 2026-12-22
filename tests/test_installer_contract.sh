@@ -158,7 +158,7 @@ fi
 
   parse_args install --advanced
   YES=0
-  PANEL_IPS_INPUT='192.0.2.1'
+  PANEL_IPS_INPUT='192.0.2.10'
   PANEL_IPS=''
   ENABLE_MASKED_BBR=auto
   MASKED_BBR_DOMAIN_INPUT=''

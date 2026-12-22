@@ -43,7 +43,7 @@ preflight_host() { :; }
 print_plan() { :; }
 PROMPT_TIMEOUT=10
 create_backup() {
-[[ "$PANEL_IPS" == 192.0.2.1 ]]
+[[ "$PANEL_IPS" == 192.0.2.10 ]]
 [[ "$XHTTP_DOMAIN" == node.example.com && -z "$MASKED_BBR_DOMAIN" ]]
 [[ "$ENABLE_BBR$EXPECT_HYSTERIA$ENABLE_XHTTP$ENABLE_MASKED_BBR" == 1110 ]]
 [[ -z "$XHTTP_TCP_PORT" && "$XHTTP_PATH" == /stable-in-443/ && "$XHTTP_SOCKET" == /dev/shm/xrxh-stable.socket ]]
@@ -69,7 +69,7 @@ exit 72
             def child_terminal():
                 os.setsid()
                 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-            command = 'cat ' + shlex.quote(str(boot)) + ' | ' + ('sudo -n ' if sudo else '') + 'env PANEL_IP=192.0.2.1 bash'
+            command = 'cat ' + shlex.quote(str(boot)) + ' | ' + ('sudo -n ' if sudo else '') + 'env PANEL_IP=192.0.2.10 bash'
             process = subprocess.Popen(['bash', '--noprofile', '--norc', '-i'], stdin=slave, stdout=slave, stderr=slave,
                                        preexec_fn=child_terminal, close_fds=True)
             os.close(slave)
