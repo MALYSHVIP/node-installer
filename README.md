@@ -1,4 +1,4 @@
-# RemnaNode Installer 4.1.13
+# RemnaNode Installer 4.1.14
 
 Установщик Remnawave Node 3.4.2 с проверенной схемой masked BBR:
 
@@ -177,7 +177,7 @@ SECRET_FILE='/root/remnanode-secret.txt' bash -s -- install --yes
 - `install.sh` - bootstrap для `curl | bash`;
 - `setup-remnanode.sh` - полный установщик и проверяющий модуль;
 - `bin/remnanode-masked-bbr-merge` - безопасная подготовка профиля панели;
-- `bin/remnanode-ssh-peers` и `bin/remnanode-ssh-peers-pull` - подписанный список разрешённых SSH peers;
+- `bin/remnanode-ssh-peers`, `bin/remnanode-ssh-peers-pull` и `bin/monitor_peer_networks.py` - подписанный список разрешённых IPv4-адресов и подсетей;
 - `bin/tokervpn-port-47800-guard` - фильтр TCP/UDP 47800 и резервирование порта;
 - `tests/test_masked_bbr_merge.py` - проверки merge, сохранения данных и запрета GECKO.
 

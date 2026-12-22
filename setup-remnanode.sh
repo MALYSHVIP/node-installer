@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.13"
+INSTALLER_VERSION="4.1.14"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -68,6 +68,7 @@ SPAMHAUS_EGRESS_GUARD_TIMER="/etc/systemd/system/remnanode-spamhaus-egress-guard
 OUTBOUND_SSH_GUARD_SCRIPT="/usr/local/sbin/remnanode-outbound-ssh-guard.sh"
 OUTBOUND_SSH_GUARD_SERVICE="/etc/systemd/system/remnanode-outbound-ssh-guard.service"
 SSH_PEERS_SCRIPT="/usr/local/sbin/remnanode-ssh-peers"
+SSH_PEERS_NETWORKS_SCRIPT="/usr/local/sbin/monitor_peer_networks.py"
 SSH_PEERS_FILE="/etc/remnanode/ssh-peers.allow"
 SSH_PEERS_SERVICE="/etc/systemd/system/remnanode-ssh-peers.service"
 SSH_PEERS_OUTBOUND_DROPIN="/etc/systemd/system/remnanode-outbound-ssh-guard.service.d/90-ssh-peers.conf"
@@ -1932,7 +1933,7 @@ backup_system_paths() {
     "$QUIC_RUNTIME_SCRIPT" "$QUIC_RUNTIME_SERVICE" \
     "$SPAMHAUS_EGRESS_GUARD_SCRIPT" "$SPAMHAUS_EGRESS_GUARD_SERVICE" "$SPAMHAUS_EGRESS_GUARD_TIMER" \
     "$OUTBOUND_SSH_GUARD_SCRIPT" "$OUTBOUND_SSH_GUARD_SERVICE" \
-    "$SSH_PEERS_SCRIPT" "$SSH_PEERS_FILE" "$SSH_PEERS_SERVICE" \
+    "$SSH_PEERS_SCRIPT" "$SSH_PEERS_FILE" "$SSH_PEERS_SERVICE" "$SSH_PEERS_NETWORKS_SCRIPT" \
     "$SSH_PEERS_OUTBOUND_DROPIN" "$SSH_PEERS_SPAMHAUS_DROPIN" \
     "$SSH_PEERS_PULL_SCRIPT" "$SSH_PEERS_PULL_SERVICE" "$SSH_PEERS_PULL_TIMER" \
     "$SSH_PEERS_PUBLIC_KEY" "$SSH_PEERS_TOKEN" "$SSH_PEERS_NODE_IP" \
@@ -2161,7 +2162,7 @@ remove_known_current_files_for_rollback() {
     "$QUIC_RUNTIME_SCRIPT" "$QUIC_RUNTIME_SERVICE" \
     "$SPAMHAUS_EGRESS_GUARD_SCRIPT" "$SPAMHAUS_EGRESS_GUARD_SERVICE" "$SPAMHAUS_EGRESS_GUARD_TIMER" \
     "$OUTBOUND_SSH_GUARD_SCRIPT" "$OUTBOUND_SSH_GUARD_SERVICE" \
-    "$SSH_PEERS_SCRIPT" "$SSH_PEERS_FILE" "$SSH_PEERS_SERVICE" \
+    "$SSH_PEERS_SCRIPT" "$SSH_PEERS_FILE" "$SSH_PEERS_SERVICE" "$SSH_PEERS_NETWORKS_SCRIPT" \
     "$SSH_PEERS_OUTBOUND_DROPIN" "$SSH_PEERS_SPAMHAUS_DROPIN" \
     "$SSH_PEERS_PULL_SCRIPT" "$SSH_PEERS_PULL_SERVICE" "$SSH_PEERS_PULL_TIMER" \
     "$SSH_PEERS_PUBLIC_KEY" "$SSH_PEERS_TOKEN" "$SSH_PEERS_NODE_IP" \
@@ -4340,8 +4341,9 @@ disable_unused_sctp() {
 }
 
 install_ssh_peers_pull_module() {
-  install_verified_python_module remnanode-ssh-peers "$SSH_PEERS_SCRIPT" '4639df3bd01ac6ef292e94ba69ed1a09689fcf1a0216c2b2535112840c7994db'
-  install_verified_python_module remnanode-ssh-peers-pull "$SSH_PEERS_PULL_SCRIPT" 'd66c279efd4792c52c1f81e4285ecf059c67702fed72dc13b4108fc02f56e826'
+  install_verified_python_module monitor_peer_networks.py "$SSH_PEERS_NETWORKS_SCRIPT" 'eb6a1f99642ce06de8a6a187e105377f64148ce491551062acb46a71ea0127d6'
+  install_verified_python_module remnanode-ssh-peers "$SSH_PEERS_SCRIPT" 'df8ecdf40758914fe220f443f784fdce0fc4a2a1d9fc1c143a1d931ac0246fc7'
+  install_verified_python_module remnanode-ssh-peers-pull "$SSH_PEERS_PULL_SCRIPT" 'b5019b4adfd71b95948aff1f9f8e2f896c2884e792719d40a7bac6e675226ab1'
   # Rebuild hooks/exemptions immediately after guard replacement. The current
   # signed generation may already be applied, so a timer tick alone is insufficient.
   if [[ -f "$SSH_PEERS_FILE" ]]; then

@@ -7,11 +7,13 @@ import json
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "bin"))
 
 
 class PullTests(unittest.TestCase):
@@ -45,6 +47,23 @@ class PullTests(unittest.TestCase):
         self.assertIn(('apply', b'1.1.1.1\n8.8.8.8\n'), self.calls)
         self.assertIn(('install-hooks', None), self.calls)
         self.assertIn(('ack', 'applied'), self.calls)
+
+    def test_signed_large_subnet_is_not_expanded(self):
+        self.payload['peer_networks'] = ['62.0.0.0/8']
+        self.sync()
+        self.assertIn(('apply', b'1.1.1.1\n8.8.8.8\n62.0.0.0/8\n'), self.calls)
+        state = json.loads(self.g['STATE_FILE'].read_text())
+        self.assertEqual(state['peer_networks'], ['62.0.0.0/8'])
+        self.calls.clear()
+        self.payload.update(generation=11, peer_networks=[])
+        self.sync()
+        self.assertIn(('apply', b'1.1.1.1\n8.8.8.8\n'), self.calls)
+
+    def test_invalid_subnet_is_rejected_before_application(self):
+        self.payload['peer_networks'] = ['0.0.0.0/0']
+        with self.assertRaises(ValueError):
+            self.sync()
+        self.assertEqual(self.calls, [])
 
     def test_same_generation_is_verified_without_reapply(self):
         self.sync(); self.calls.clear(); self.sync()

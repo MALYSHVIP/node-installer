@@ -24,6 +24,7 @@ bundle = {'version': re.search(r'^INSTALLER_VERSION="([^"]+)"', source, re.M)[1]
           'functions': {a: source[source.index('\n'+a+'() {')+1:source.index('\n'+b+'() {')]
                         for a, b in functions.items()},
           'peers_source': (ROOT / 'bin/remnanode-ssh-peers').read_text(),
+          'peer_networks_source': (ROOT / 'bin/monitor_peer_networks.py').read_text(),
           'port_47800_source': (ROOT / 'bin/tokervpn-port-47800-guard').read_text(),
           'server_source': definition('server'), 'connect_source': definition('connect')}
 if os.geteuid() != 0:

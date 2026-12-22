@@ -131,10 +131,15 @@ try:
     for port in [25,465,587,2525]:result('smtp_output_'+dst+'_'+str(port),not connect(dst,port));result('smtp_forward_'+dst+'_'+str(port),not client(c,dst,port))
   elif name=='write_outbound_ssh_guard':
    result('ssh_block_unknown_v4',not connect('198.18.20.2',22));result('ssh_block_unknown_v6',not connect('2001:db8:20::2',22));result('ssh_forward_block',not client(c,'198.18.20.2',22))
-   g={};exec(B['peers_source'].replace("if __name__ == '__main__':", "if False:"),g);g['refresh_peer_guard'](['198.18.20.2']);g['refresh_legacy'](['198.18.20.2'])
+   import sys,types
+   module=types.ModuleType('monitor_peer_networks');exec(B['peer_networks_source'],module.__dict__);sys.modules[module.__name__]=module
+   g={};exec(B['peers_source'].replace("if __name__ == '__main__':", "if False:"),g);g['refresh_peer_guard'](['198.18.20.2'],[]);g['refresh_legacy'](['198.18.20.2'],[])
    result('ssh_forward_reply_source22',client(c,'198.18.20.2',443,source=['198.18.10.3',22]))
    result('ssh_allow_managed_peer',connect('198.18.20.2',22));result('ssh_deny_other_peer',not connect('198.18.20.3',22));result('ssh_forward_stays_blocked',not client(c,'198.18.20.2',22))
-   peer_path=ROOT/'managed-peers';peer_path.write_text('8.8.8.8\n');g['PEERS']=peer_path;g['refresh_peer_guard'](['8.8.8.8']);g['refresh_legacy'](['8.8.8.8'])
+   g['refresh_peer_guard'](['198.18.20.2'],['198.18.20.2/31']);g['refresh_legacy'](['198.18.20.2'],['198.18.20.2/31'])
+   result('ssh_allow_member_via_native_subnet',connect('198.18.20.3',22))
+   peer_path=ROOT/'managed-peers';peer_path.write_text('8.8.8.8\n');g['PEERS']=peer_path;g['refresh_peer_guard'](['8.8.8.8'],[]);g['refresh_legacy'](['8.8.8.8'],[])
+   result('ssh_removed_subnet_member_is_blocked',not connect('198.18.20.3',22))
    g['verify_runtime']();result('ssh_runtime_policy_verification',True)
    run(['nft','flush','chain','inet','remnanode_ssh_peers','output'])
    rejected=False

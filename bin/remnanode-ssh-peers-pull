@@ -6,6 +6,7 @@ import stat
 import hashlib
 import hmac
 import ipaddress
+from monitor_peer_networks import networks as normalize_networks
 import json
 import os
 from pathlib import Path
@@ -185,6 +186,7 @@ def sync_locked():
     payload = envelope.get('payload')
     canonical = verify_signature(payload, envelope['signature'])
     peers = validate_payload(payload, ip)
+    subnet_list = normalize_networks(payload.get('peer_networks', []))
     digest = hashlib.sha256(canonical).hexdigest()
     if STATE_FILE.exists():
         trusted_file(STATE_FILE)
@@ -194,14 +196,14 @@ def sync_locked():
         raise ValueError('manifest rollback detected')
     if generation == old.get('generation') and digest != old.get('digest'):
         raise ValueError('generation collision')
-    needs_apply = generation > int(old.get('generation', 0))
+    needs_apply = generation > int(old.get('generation', 0)) or old.get('peer_networks', []) != subnet_list
     if not needs_apply and not MASTER_MODE.exists():
         try:
             run(APPLIER, 'verify', timeout=15)
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
             needs_apply = True
     if needs_apply:
-        peer_text = ''.join(value + '\n' for value in peers).encode()
+        peer_text = ''.join(value + '\n' for value in [*peers, *subnet_list]).encode()
         applier = MASTER_APPLIER if MASTER_MODE.exists() else APPLIER
         try:
             run(applier, 'apply', input_bytes=peer_text, timeout=40)
@@ -211,7 +213,8 @@ def sync_locked():
             send_ack(ip, token, generation, digest, 'error')
             raise
         atomic_write(STATE_FILE, json.dumps({'generation': generation,
-                                             'digest': digest}).encode())
+                                             'digest': digest,
+                                             'peer_networks': subnet_list}).encode())
         print(f'APPLIED generation={generation} peers={len(peers)}')
     send_ack(ip, token, generation, digest, 'applied')
 

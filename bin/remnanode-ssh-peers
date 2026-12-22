@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Replace the node's SSH destination allowlist without touching inbound SSH."""
 import ipaddress
+from monitor_peer_networks import split_peers, intervals, nft_intervals
 import os
 from pathlib import Path
 import subprocess
@@ -23,22 +24,8 @@ def run(*argv, input_text=None, check=True):
 
 
 def normalize(raw):
-    if len(raw) > 32768:
-        raise ValueError('allowlist exceeds 32 KiB')
-    peers = set()
-    for line in raw.splitlines():
-        value = line.strip()
-        if not value:
-            continue
-        address = ipaddress.ip_address(value)
-        if not isinstance(address, ipaddress.IPv4Address):
-            raise ValueError('only IPv4 nodes are supported by this allowlist')
-        if not address.is_global:
-            raise ValueError(f'non-public address is not a node: {value}')
-        peers.add(str(address))
-    if len(peers) > 512:
-        raise ValueError('too many nodes')
-    return sorted(peers, key=lambda value: int(ipaddress.IPv4Address(value)))
+    peers, prefixes = split_peers(raw)
+    return peers + prefixes
 
 
 def write_atomic(path, data):
@@ -71,11 +58,12 @@ def table_exists(name):
     return run('nft', 'list', 'table', 'inet', name, check=False).returncode == 0
 
 
-def refresh_peer_guard(peers):
+def refresh_peer_guard(peers, prefixes):
+    peers = intervals(peers, prefixes)
     prefix = f'delete table inet {TABLE}\n' if table_exists(TABLE) else ''
     elements = 'elements = { ' + ', '.join(peers) + ' };' if peers else ''
     nft_batch(prefix + f'''table inet {TABLE} {{
-    set allowed_v4 {{ type ipv4_addr; {elements} }}
+    set allowed_v4 {{ type ipv4_addr; flags interval; {elements} }}
     chain output {{
         type filter hook output priority -8; policy accept;
         ct state established,related accept
@@ -90,7 +78,7 @@ def refresh_peer_guard(peers):
 ''')
 
 
-def refresh_legacy(peers):
+def refresh_legacy(peers, prefixes):
     for table in LEGACY:
         if not table_exists(table):
             continue
@@ -104,7 +92,15 @@ def refresh_legacy(peers):
                 run('nft', 'insert', 'rule', 'inet', table, chain,
                     'ip', 'daddr', '@ssh_peer_v4', 'tcp', 'dport', '22',
                     'accept', 'comment', RULE_MARK)
-        source = f'flush set inet {table} ssh_peer_v4\n'
+        network_mark = 'remnanode-managed-ssh-subnets'
+        if run('nft', 'list', 'set', 'inet', table, 'ssh_subnet_v4', check=False).returncode:
+            run('nft', 'add', 'set', 'inet', table, 'ssh_subnet_v4', '{ type ipv4_addr; flags interval; }')
+        if network_mark not in current:
+            run('nft', 'insert', 'rule', 'inet', table, 'output',
+                'ip', 'daddr', '@ssh_subnet_v4', 'tcp', 'dport', '22', 'accept', 'comment', network_mark)
+        source = f'flush set inet {table} ssh_peer_v4\nflush set inet {table} ssh_subnet_v4\n'
+        if prefixes:
+            source += f'add element inet {table} ssh_subnet_v4 {{ ' + ', '.join(intervals([], prefixes)) + ' }\n'
         if peers:
             source += (f'add element inet {table} ssh_peer_v4 '
                        + '{ ' + ', '.join(peers) + ' }\n')
@@ -112,21 +108,21 @@ def refresh_legacy(peers):
 
 
 def refresh(mode='all'):
-    peers = normalize(PEERS.read_text() if PEERS.exists() else '')
+    peers, prefixes = split_peers(PEERS.read_text() if PEERS.exists() else '')
     if mode == 'all':
-        refresh_peer_guard(peers)
-    refresh_legacy(peers)
+        refresh_peer_guard(peers, prefixes)
+    refresh_legacy(peers, prefixes)
     print(f'APPLIED count={len(peers)}')
 
 
 def verify_runtime():
-    peers = normalize(PEERS.read_text())
-    def check_set(table, name):
+    peers, prefixes = split_peers(PEERS.read_text())
+    def check_set(table, name, expected):
         data = run('nft', '-j', 'list', 'set', 'inet', table, name).stdout
         sets = [item['set'] for item in __import__('json').loads(data)['nftables'] if 'set' in item]
-        if len(sets) != 1 or set(sets[0].get('elem', [])) != set(peers):
+        if len(sets) != 1 or nft_intervals(sets[0].get('elem', [])) != expected:
             raise ValueError('managed SSH peer set differs from the saved list')
-    check_set(TABLE, 'allowed_v4')
+    check_set(TABLE, 'allowed_v4', intervals(peers, prefixes))
     for chain in ('output', 'forward'):
         data = run('nft', '-j', 'list', 'chain', 'inet', TABLE, chain).stdout
         rules = [item['rule'] for item in __import__('json').loads(data)['nftables'] if 'rule' in item]
@@ -143,8 +139,10 @@ def verify_runtime():
     for table in LEGACY:
         if not table_exists(table):
             continue
-        check_set(table, 'ssh_peer_v4')
-        if RULE_MARK not in run('nft', 'list', 'chain', 'inet', table, 'output').stdout:
+        check_set(table, 'ssh_peer_v4', intervals(peers, []))
+        check_set(table, 'ssh_subnet_v4', intervals([], prefixes))
+        chain = run('nft', 'list', 'chain', 'inet', table, 'output').stdout
+        if RULE_MARK not in chain or 'remnanode-managed-ssh-subnets' not in chain:
             raise ValueError('managed SSH peer exception is missing')
 
 
