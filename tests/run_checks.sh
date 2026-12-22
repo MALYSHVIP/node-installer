@@ -7,9 +7,10 @@ python3 - <<'PY'
 import ast
 from pathlib import Path
 for path in Path('bin').iterdir():
-    if path.is_file():
+    if path.is_file() and path.suffix != '.cjs':
         ast.parse(path.read_text())
 PY
+node --test tests/test_ip_checks_policy.cjs
 bash tests/test_installer_contract.sh
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 python3 tests/run_network_guards.py

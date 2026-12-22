@@ -1,0 +1,164 @@
+'use strict';
+
+const http = require('node:http');
+const path = require('node:path');
+
+const CONFIG_PATH = '/internal/get-config';
+const NODE_MAIN = '/opt/app/dist/main.js';
+const RULE_TAG = 'TOKERVPN-IP-CHECKS-BLOCK';
+const IPIFY = 'full:api.ipify.org';
+const DOMAINS = [
+  'full:ipv4-internet.yandex.net', 'full:ipv6-internet.yandex.net',
+  'full:ifconfig.me', IPIFY, 'full:checkip.amazonaws.com',
+  'full:ip.mail.ru', 'full:trace-flow.ru',
+];
+const PROXY_PROTOCOLS = new Set([
+  'vless', 'vmess', 'trojan', 'hysteria', 'shadowsocks', 'socks', 'wireguard',
+]);
+
+function isIpifyDnsRule(rule) {
+  return rule?.action === 'return' && rule.rCode === 3 && rule.qType == null
+    && rule.domain?.length === 1 && rule.domain[0] === IPIFY;
+}
+
+function withIpCheckPolicy(config) {
+  if (!Array.isArray(config?.inbounds) || !Array.isArray(config.outbounds)) {
+    return config;
+  }
+  const isClientInbound = inbound => PROXY_PROTOCOLS.has(inbound.protocol) && inbound.tag;
+  const inboundTags = config.inbounds.filter(isClientInbound).map(inbound => inbound.tag);
+  if (inboundTags.length === 0) {
+    return config;
+  }
+
+  const hosts = { ...config.dns?.hosts };
+  for (const name of Object.keys(hosts)) {
+    if (['api.ipify.org', IPIFY].includes(name.toLowerCase().replace(/\.$/, ''))) {
+      delete hosts[name];
+    }
+  }
+  hosts[IPIFY] = '#3';
+
+  const outbounds = config.outbounds.map(outbound => {
+    const settings = outbound.settings ?? {};
+    if (outbound.protocol !== 'dns' || settings.nonIPQuery != null || settings.blockTypes != null) {
+      return outbound;
+    }
+    return {
+      ...outbound,
+      settings: {
+        ...settings,
+        rules: [
+          { domain: [IPIFY], action: 'return', rCode: 3 },
+          ...(settings.rules ?? []).filter(rule => !isIpifyDnsRule(rule)),
+        ],
+      },
+    };
+  });
+  let blockTag = outbounds.find(outbound => outbound.protocol === 'blackhole' && outbound.tag)?.tag;
+  if (!blockTag) {
+    const tags = new Set(outbounds.map(outbound => outbound.tag));
+    blockTag = 'TOKERVPN-IP-CHECKS-DROP';
+    while (tags.has(blockTag)) {
+      blockTag += '-local';
+    }
+    if (outbounds.length === 0) {
+      // Adding the blackhole must never make it the default outbound.
+      outbounds.push({ protocol: 'freedom', tag: 'TOKERVPN-DEFAULT-DIRECT' });
+    }
+    outbounds.push({ protocol: 'blackhole', tag: blockTag });
+  }
+
+  const rules = [...(config.routing?.rules ?? [])];
+  const firstUserRule = rules[0]?.outboundTag === 'REMNAWAVE_API' ? 1 : 0;
+  const existing = rules.find(rule => /^TOKERVPN-IP-CHECKS-BLOCK(?:-local)*$/.test(rule.ruleTag)
+    && outbounds.some(outbound => outbound.protocol === 'blackhole' && outbound.tag === rule.outboundTag)
+    && inboundTags.every(tag => rule.inboundTag?.includes(tag))
+    && DOMAINS.every(domain => rule.domain?.includes(domain))
+    && Object.keys(rule).every(key => ['type', 'ruleTag', 'inboundTag', 'domain', 'outboundTag'].includes(key)));
+  if (rules[firstUserRule] !== existing || !existing) {
+    if (existing) {
+      rules.splice(rules.indexOf(existing), 1);
+    }
+    const tags = new Set(rules.map(rule => rule.ruleTag));
+    let ruleTag = RULE_TAG;
+    while (tags.has(ruleTag) && !existing) {
+      ruleTag += '-local';
+    }
+    rules.splice(firstUserRule, 0, existing ?? {
+      type: 'field', ruleTag, inboundTag: inboundTags, domain: DOMAINS, outboundTag: blockTag,
+    });
+  }
+  const inbounds = config.inbounds.map(inbound => {
+    if (!isClientInbound(inbound) || inbound.sniffing != null) {
+      return inbound;
+    }
+    return {
+      ...inbound,
+      sniffing: { enabled: true, routeOnly: true, destOverride: ['http', 'tls', 'quic'] },
+    };
+  });
+  return { ...config, inbounds, dns: { ...config.dns, hosts }, outbounds, routing: { ...config.routing, rules } };
+}
+
+function installConfigPolicy(socketName) {
+  if (!/^rwint-[a-zA-Z0-9_-]+$/.test(socketName ?? '')) {
+    throw new Error('RemnaNode internal config socket is unavailable');
+  }
+  const emit = http.Server.prototype.emit;
+  http.Server.prototype.emit = function (event, ...args) {
+    if (event === 'request' && this.address() === '\0' + socketName) {
+      const [request, response] = args;
+      if (request.method === 'GET' && request.url.split('?', 1)[0] === CONFIG_PATH) {
+        request.headers['accept-encoding'] = 'identity';
+        const writeHead = response.writeHead;
+        const write = response.write;
+        const end = response.end;
+        // Express declares the headers before passing its complete JSON buffer
+        // to end(). Defer that implicit header write so the length can be set.
+        response.writeHead = function (status, ...headers) {
+          if (!this.headersSent && headers.length === 0 && status === 200) {
+            this.statusCode = status;
+            return this;
+          }
+          return writeHead.call(this, status, ...headers);
+        };
+        response.write = function (...chunks) {
+          this.writeHead = writeHead;
+          return write.apply(this, chunks);
+        };
+        response.end = function (body, ...rest) {
+          this.writeHead = writeHead;
+          if (this.statusCode === 200 && !this.headersSent
+            && (typeof body === 'string' || Buffer.isBuffer(body))) {
+            try {
+              const data = JSON.parse(body);
+              const config = data?.response ?? data;
+              const updated = withIpCheckPolicy(config);
+              if (updated !== config) {
+                const output = Buffer.from(JSON.stringify(data.response ? { ...data, response: updated } : updated));
+                this.removeHeader('ETag');
+                this.setHeader('Content-Length', output.length);
+                return end.call(this, output, ...rest);
+              }
+            } catch {
+              console.error('[TokerVPN] Failed to apply the IP-check policy to the local Xray configuration.');
+              this.statusCode = 500;
+              this.removeHeader('ETag');
+              this.setHeader('Content-Length', 0);
+              return end.call(this);
+            }
+          }
+          return end.call(this, body, ...rest);
+        };
+      }
+    }
+    return emit.call(this, event, ...args);
+  };
+}
+
+module.exports = { withIpCheckPolicy, installConfigPolicy };
+
+if (process.argv[1] && path.resolve(process.argv[1]) === NODE_MAIN) {
+  installConfigPolicy(process.env.INTERNAL_SOCKET_PATH);
+}

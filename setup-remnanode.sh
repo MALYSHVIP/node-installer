@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.14"
+INSTALLER_VERSION="4.1.15"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -35,6 +35,9 @@ MIN_XRAY_VERSION="26.7.28"
 NODE_ROOT="/opt/remnanode"
 COMPOSE_FILE="$NODE_ROOT/docker-compose.yml"
 ENV_FILE="$NODE_ROOT/.env"
+IP_CHECKS_MODULE="tokervpn-ip-checks.cjs"
+IP_CHECKS_SHA256="8e656731558f62cc418464f9fb382adbeecfd0f3bcc21f02f1e1d51ce758f25e"
+IP_CHECKS_CONTAINER_FILE="/opt/app/tokervpn-ip-checks.cjs"
 TLS_DIR="/etc/remnanode/tls"
 LOG_DIR="/var/log/remnanode"
 STATE_DIR="/var/lib/remnanode-installer"
@@ -4218,10 +4221,8 @@ verify_antiabuse_guards() {
   return 0
 }
 
-install_verified_python_module() (
-  local name="$1" target="$2" expected="$3" source_file="" local_source="" attempt=0
-  source_file="$(mktemp /tmp/remnanode-module.XXXXXX)"
-  trap 'rm -f "$source_file"' EXIT
+fetch_verified_module() {
+  local name="$1" source_file="$2" expected="$3" local_source="" attempt=0
   local_source="$(dirname "${BASH_SOURCE[0]}")/bin/$name"
   if [[ -f "$local_source" && ! -L "$local_source" ]]; then
     cp "$local_source" "$source_file"
@@ -4238,6 +4239,13 @@ install_verified_python_module() (
     done
   fi
   [[ "$(sha256sum "$source_file" | awk '{print $1}')" == "$expected" ]] || die "Контрольная сумма модуля $name не совпадает."
+}
+
+install_verified_python_module() (
+  local name="$1" target="$2" expected="$3" source_file=""
+  source_file="$(mktemp /tmp/remnanode-module.XXXXXX)"
+  trap 'rm -f "$source_file"' EXIT
+  fetch_verified_module "$name" "$source_file" "$expected"
   python3 - "$source_file" <<'PYMODULE'
 import ast, pathlib, sys
 ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
@@ -6265,16 +6273,32 @@ verify_core_revocation_guard_runtime() {
   log "Runtime Hysteria guard: $CORE_REVOCATION_MODE; checksum подтверждён."
 }
 
+tokervpn_ip_checks_enabled() {
+  [[ " $PANEL_IPS " == *' 192.0.2.1 '* || " $PANEL_IPS " == *' 192.0.2.1/32 '* ]]
+}
+
 render_node_files() {
-  local shm_mount=""
+  local shm_mount="" policy_mount=""
   local setting="" value=""
 
   STAGE_DIR="$(mktemp -d /tmp/remnanode-stage.XXXXXX)"
   chmod 0700 "$STAGE_DIR"
 
+  if tokervpn_ip_checks_enabled; then
+    fetch_verified_module "$IP_CHECKS_MODULE" "$STAGE_DIR/$IP_CHECKS_MODULE" "$IP_CHECKS_SHA256"
+    chmod 0644 "$STAGE_DIR/$IP_CHECKS_MODULE"
+    timeout 30 docker run --rm --network none --cap-drop ALL --read-only \
+      -v "$STAGE_DIR/$IP_CHECKS_MODULE:$IP_CHECKS_CONTAINER_FILE:ro" \
+      --entrypoint node "$SELECTED_IMAGE_ID" --check "$IP_CHECKS_CONTAINER_FILE"
+    policy_mount="      - $NODE_ROOT/$IP_CHECKS_MODULE:$IP_CHECKS_CONTAINER_FILE:ro"
+  fi
+
   {
     printf 'NODE_PORT=%s\n' "$NODE_PORT"
     printf 'SECRET_KEY=%s\n' "$SECRET_VALUE"
+    if tokervpn_ip_checks_enabled; then
+      printf 'NODE_OPTIONS=--require=%s\n' "$IP_CHECKS_CONTAINER_FILE"
+    fi
     # Only documented Node 3.4.1 booleans may be carried forward. Never inherit
     # old CUSTOM_CORE_URL, patched entrypoints or generated internal tokens.
     for setting in DISABLE_HASHED_SET_CHECK NFTABLES_LOGGING NFTABLES_ACCEPT_REPLY_TRAFFIC SNI_VERIFICATION; do
@@ -6326,6 +6350,7 @@ services:
       - $LOG_DIR:/var/log/xray
       - $LOG_DIR:/var/log/remnanode
 $shm_mount
+$policy_mount
     logging:
       driver: json-file
       options:
@@ -6341,12 +6366,20 @@ node_files_changed() {
   [[ -r "$ENV_FILE" ]] || return 0
   cmp -s "$STAGE_DIR/docker-compose.yml" "$COMPOSE_FILE" || return 0
   cmp -s "$STAGE_DIR/.env" "$ENV_FILE" || return 0
+  if tokervpn_ip_checks_enabled; then
+    [[ ! -L "$NODE_ROOT/$IP_CHECKS_MODULE" ]] || return 0
+    [[ "$(stat -c '%u:%a' "$NODE_ROOT/$IP_CHECKS_MODULE" 2>/dev/null || true)" == 0:644 ]] || return 0
+    cmp -s "$STAGE_DIR/$IP_CHECKS_MODULE" "$NODE_ROOT/$IP_CHECKS_MODULE" || return 0
+  fi
   return 1
 }
 
 install_rendered_files() {
   if node_files_changed; then
     INSTALL_CHANGED=1
+    if tokervpn_ip_checks_enabled; then
+      install -T -m 0644 -o root -g root "$STAGE_DIR/$IP_CHECKS_MODULE" "$NODE_ROOT/$IP_CHECKS_MODULE"
+    fi
     install -m 0640 "$STAGE_DIR/docker-compose.yml" "$COMPOSE_FILE"
     install -m 0600 "$STAGE_DIR/.env" "$ENV_FILE"
   fi
@@ -6582,6 +6615,29 @@ try:
             raise ValueError('Profile too large')
         config = json.loads(data)
         config = config.get('response', config)
+        if sys.argv[1] == 'ip-checks':
+            domains = {'full:' + domain for domain in (
+                'ipv4-internet.yandex.net', 'ipv6-internet.yandex.net',
+                'ifconfig.me', 'api.ipify.org', 'checkip.amazonaws.com',
+                'ip.mail.ru', 'trace-flow.ru',
+            )}
+            protocols = {'vless', 'vmess', 'trojan', 'hysteria', 'shadowsocks', 'socks', 'wireguard'}
+            inbounds = {item['tag'] for item in config.get('inbounds', [])
+                        if item.get('tag') and item.get('protocol') in protocols}
+            if not inbounds:
+                print('pending')
+                raise SystemExit(0)
+            blackholes = {item.get('tag') for item in config.get('outbounds', [])
+                          if item.get('protocol') == 'blackhole'}
+            rule = next((item for item in config.get('routing', {}).get('rules', [])
+                         if item.get('outboundTag') != 'REMNAWAVE_API'), {})
+            hosts = config.get('dns', {}).get('hosts', {})
+            applied = (rule.get('outboundTag') in blackholes
+                       and inbounds <= set(rule.get('inboundTag', []))
+                       and domains <= set(rule.get('domain', []))
+                       and hosts.get('full:api.ipify.org') == '#3')
+            print('active' if applied else 'missing')
+            raise SystemExit(0)
         if len(sys.argv) > 1 and sys.argv[1] == 'transports':
             inbounds = config.get('inbounds', [])
             print(json.dumps({
@@ -7072,6 +7128,13 @@ run_install() {
   activate_node
   start_xhttp_socket_guard
   verify_node
+  if tokervpn_ip_checks_enabled; then
+    case "$(read_live_profile_for_cover_check ip-checks)" in
+      active) log "TokerVPN: DNS и блокировка подключений к сервисам проверки IP подтверждены в профиле." ;;
+      missing) die "TokerVPN: действующий профиль Xray не получил политику проверки IP." ;;
+      *) log "TokerVPN: модуль проверки IP установлен; он применит политику после загрузки профиля панели." ;;
+    esac
+  fi
   verify_antiabuse_guards
   verify_ssh_protection
   cleanup_legacy_bittorrent_runtime

@@ -1,0 +1,101 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const { once } = require('node:events');
+const { test } = require('node:test');
+const { withIpCheckPolicy, installConfigPolicy } = require('../bin/tokervpn-ip-checks.cjs');
+
+const presetRule = { type: 'field', inboundTag: ['REMNAWAVE_INBOUND_API'], outboundTag: 'REMNAWAVE_API' };
+const localDnsRule = { domain: ['full:safe.example'], action: 'direct' };
+const profile = {
+  inbounds: [
+    { tag: 'REMNAWAVE_INBOUND_API', protocol: 'dokodemo-door' },
+    { tag: 'first', protocol: 'vless', settings: { clients: [{ id: 'test-client' }] } },
+    { tag: 'second', protocol: 'hysteria', sniffing: { enabled: false } },
+  ],
+  outbounds: [
+    { tag: 'DIRECT', protocol: 'freedom' },
+    { tag: 'EXISTING-DNS', protocol: 'dns', settings: { rules: [localDnsRule] } },
+  ],
+  routing: { domainStrategy: 'AsIs', rules: [presetRule, { type: 'field', port: '443', outboundTag: 'DIRECT' }] },
+  dns: { servers: ['127.0.0.1'], hosts: { 'safe.example': '192.0.2.9' } },
+  stats: {},
+};
+
+test('preserves panel services and updates only the relevant DNS and routing rules', () => {
+  const baseline = structuredClone(profile);
+  const filtered = withIpCheckPolicy(profile);
+  const rule = filtered.routing.rules[1];
+  assert.equal(rule.ruleTag, 'TOKERVPN-IP-CHECKS-BLOCK');
+  assert.deepEqual(rule.inboundTag, ['first', 'second']);
+  assert.equal(rule.domain.length, 7);
+  assert.ok(rule.domain.includes('full:api.ipify.org'));
+  assert.ok(!rule.domain.includes('full:www.gosuslugi.ru'));
+  assert.deepEqual(filtered.inbounds[1].settings, profile.inbounds[1].settings);
+  assert.equal(filtered.inbounds[1].sniffing.routeOnly, true);
+  assert.equal(filtered.inbounds[2], profile.inbounds[2]);
+  assert.deepEqual(filtered.dns.hosts, { 'safe.example': '192.0.2.9', 'full:api.ipify.org': '#3' });
+  assert.deepEqual(filtered.dns.servers, profile.dns.servers);
+  assert.deepEqual(filtered.routing.rules.filter((_, index) => index !== 1), profile.routing.rules);
+  assert.deepEqual(filtered.outbounds[0], profile.outbounds[0]);
+  assert.deepEqual(filtered.outbounds[2], { protocol: 'blackhole', tag: rule.outboundTag });
+  assert.deepEqual(filtered.outbounds[1].settings.rules, [
+    { domain: ['full:api.ipify.org'], action: 'return', rCode: 3 }, localDnsRule,
+  ]);
+  assert.deepEqual(withIpCheckPolicy(filtered), filtered);
+  assert.deepEqual(profile, baseline);
+});
+
+test('reuses safe existing rules, including a profile already updated in the panel', () => {
+  const filtered = withIpCheckPolicy(profile);
+  const samePolicyLater = {
+    ...filtered, routing: { rules: [presetRule, ...filtered.routing.rules.slice(1).reverse()] },
+  };
+  assert.deepEqual(withIpCheckPolicy(samePolicyLater).routing.rules, filtered.routing.rules);
+  const legacy = { tag: 'legacy', protocol: 'dns', settings: { nonIPQuery: 'skip' } };
+  assert.equal(withIpCheckPolicy({ ...profile, outbounds: [legacy] }).outbounds[0], legacy);
+  assert.deepEqual(withIpCheckPolicy({ ...profile, outbounds: [] }).outbounds.map(item => item.protocol),
+    ['freedom', 'blackhole']);
+  assert.deepEqual(withIpCheckPolicy({}), {});
+});
+
+test('rewrites only the config response on the Linux abstract socket', { skip: process.platform !== 'linux' }, async () => {
+  const name = `rwint-policy-test-${process.pid}`;
+  const socketPath = '\0' + name;
+  const configPath = '/internal/get-config?token=synthetic';
+  installConfigPolicy(name);
+  const body = JSON.stringify({ response: profile });
+  const respond = (req, res) => {
+    if (req.url === configPath && req.headers['accept-encoding'] === 'identity') {
+      res.setHeader('X-Identity', '1');
+    }
+    res.setHeader('Content-Length', Buffer.byteLength(body));
+    res.setHeader('ETag', 'test-config');
+    res.writeHead(200);
+    res.end(body);
+  };
+  const internal = http.createServer(respond).listen(socketPath);
+  const external = http.createServer(respond).listen(0, '127.0.0.1');
+  try {
+    await Promise.all([once(internal, 'listening'), once(external, 'listening')]);
+    const request = (options, path) => new Promise((resolve, reject) => {
+      http.get({ ...options, path, headers: { 'Accept-Encoding': 'gzip' } }, res => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => { data += chunk; });
+        res.on('end', () => resolve({ headers: res.headers, data }));
+      }).on('error', reject);
+    });
+    const transformed = await request({ socketPath }, configPath);
+    assert.equal(transformed.headers['x-identity'], '1');
+    assert.equal(transformed.headers.etag, undefined);
+    assert.equal(Number(transformed.headers['content-length']), Buffer.byteLength(transformed.data));
+    assert.deepEqual(JSON.parse(transformed.data).response, withIpCheckPolicy(profile));
+    assert.equal((await request({ socketPath }, '/internal/webhook')).data, body);
+    assert.equal((await request({ host: '127.0.0.1', port: external.address().port }, configPath)).data, body);
+  } finally {
+    internal.close();
+    external.close();
+  }
+});
