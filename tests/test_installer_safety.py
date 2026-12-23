@@ -29,6 +29,8 @@ nft() {{ echo UNEXPECTED_NFT >&2; return 90; }}
 apt-get() {{ echo UNEXPECTED_APT >&2; return 90; }}
 swapon() {{ return 1; }}
 sleep() {{ :; }}
+certbot_family_supported() {{ return 1; }}
+acme_directory_ready() {{ echo UNEXPECTED_ACME >&2; return 90; }}
 """
         r = subprocess.run([BASH, "-c", prelude + code], capture_output=True, text=True, timeout=20)
         if ok:
@@ -129,6 +131,282 @@ request_letsencrypt_certificate certonly --webroot
 """, ok=False)
         self.assertIn('TLS для node.example.com не выпущен', result.stderr)
         self.assertEqual((self.root / 'attempts').read_text(), 'attempt\n')
+
+    def test_acme_timeout_then_missing_authorization_then_success(self):
+        self.shell(r"""
+BACKUP_DIR="$T"
+ACME_PROXY_FILE="$T/none"
+XHTTP_DOMAIN=node.example.com
+find_usable_certbot_lineage() { return 1; }
+certbot_family_supported() { return 1; }
+sleep() { echo "$1" >>"$T/waits"; }
+verify_acme_http_path() { echo ok >>"$T/checks"; }
+timeout() {
+  [[ "$*" == '--kill-after=5s 110s certbot certonly --webroot' ]] || exit 89
+  echo try >>"$T/attempts"
+  case $(wc -l <"$T/attempts" | tr -d ' ') in
+    1) echo 'requests.exceptions.ReadTimeout: Read timed out. (read timeout=45)' >&2; return 1 ;;
+    2) echo 'Error finalizing order :: authorizations for these identifiers not found: node.example.com' >&2; return 1 ;;
+    3) echo 'issued' ;;
+    *) exit 88 ;;
+  esac
+}
+request_letsencrypt_certificate certonly --webroot
+""")
+        self.assertEqual((self.root / 'waits').read_text().split(), ['15', '45'])
+        self.assertEqual((self.root / 'checks').read_text().split(), ['ok'] * 2)
+        self.assertEqual((self.root / 'certbot-http01.log').read_text(), 'issued\n')
+        logs = list(self.root.glob('certbot-http01.attempt-*.log'))
+        self.assertEqual(len(logs), 2)
+        for log in logs:
+            self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    def test_acme_exhaustion_is_bounded_and_rolls_back_once(self):
+        result = self.shell(r"""
+BACKUP_DIR="$T"
+ACME_PROXY_FILE="$T/none"
+XHTTP_DOMAIN=node.example.com
+MUTATION_STARTED=1
+rollback_from_backup() { echo rollback >>"$T/rollback"; }
+find_usable_certbot_lineage() { return 1; }
+sleep() { echo "$1" >>"$T/waits"; }
+verify_acme_http_path() { echo ok >>"$T/checks"; }
+timeout() {
+  echo try >>"$T/attempts"
+  echo 'Error finalizing order :: authorizations for these identifiers not found: node.example.com'
+  return 1
+}
+request_letsencrypt_certificate certonly
+""", ok=False)
+        self.assertEqual((self.root / 'waits').read_text().split(), ['15', '45', '90'])
+        self.assertEqual((self.root / 'attempts').read_text().split(), ['try'] * 4)
+        self.assertEqual((self.root / 'checks').read_text().split(), ['ok'] * 3)
+        self.assertEqual((self.root / 'rollback').read_text().split(), ['rollback'])
+        self.assertIn('--resume-tls', result.stderr)
+        self.assertNotIn('TCP/80', result.stderr)
+
+    def test_acme_permanent_errors_override_timeout(self):
+        self.shell(r"""
+for failure in 'Type: unauthorized' 'NXDOMAIN' 'Invalid response' 'Incorrect TXT record' \
+ 'urn:ietf:params:acme:error:rateLimited' 'HTTP 429' 'Retry-After: 500' \
+ 'too many failed authorizations' 'Type: caa' 'CERTIFICATE_VERIFY_FAILED' \
+ 'accountDoesNotExist' 'urn:ietf:params:acme:error:rejectedIdentifier'; do
+  printf '%s\nReadTimeout\n' "$failure" >"$T/error"
+  [[ "$(acme_failure_kind "$T/error" 124)" == stop ]]
+done
+echo 'unknown error' >"$T/error"
+[[ "$(acme_failure_kind "$T/error" 1)" == stop ]]
+[[ "$(acme_failure_kind "$T/error" 124)" == transport ]]
+""")
+
+    def test_acme_recover_completed_order_before_another_request(self):
+        self.shell(r"""
+BACKUP_DIR="$T"
+ACME_PROXY_FILE="$T/none"
+CERTBOT_DNS_CREDENTIALS="$T/no-token"
+XHTTP_DOMAIN=node.example.com
+TLS_DIR="$T"
+tls_pair_usable_for_domain() { [[ "$1" == "$T/managed/fullchain.pem" ]]; }
+find_usable_certbot_lineage() { [[ -e "$T/issued" ]] && echo "$T/managed"; }
+verify_acme_http_path() { [[ ! -e "$T/issued" ]]; }
+copy_tls_pair() { [[ "$*" == "$T/managed/fullchain.pem $T/managed/privkey.pem" ]]; }
+timeout() { [[ ! -e "$T/issued" ]] || exit 89; touch "$T/issued"; return 124; }
+obtain_or_copy_certificate
+[[ "$CERTBOT_MANAGED" == 1 && "$CERTBOT_LINEAGE_DIR" == "$T/managed" ]]
+""")
+
+    def test_acme_reject_certificate_for_different_hostname(self):
+        self.shell(r"""
+openssl() {
+  [[ "$*" == *"-checkhost node.example.com"* ]] && echo 'Hostname node.example.com does match certificate' ||
+    echo 'Hostname wrong.example.com does NOT match certificate'
+  return 0
+}
+certificate_matches_domain cert node.example.com
+if certificate_matches_domain cert wrong.example.com; then exit 90; fi
+""")
+
+    def test_acme_optional_proxy_rotation_is_scoped_and_quiet(self):
+        result = self.shell(r"""
+BACKUP_DIR="$T"
+XHTTP_DOMAIN=node.example.com
+ACME_PROXY_FILE="$T/proxies"
+require_trusted_root_file() { [[ "$1" == "$ACME_PROXY_FILE" ]]; }
+stat() { echo '0:600'; }
+printf '%s\n' '# private routes' 'a.example.org:3128' 'b.example.org:3128' 'c.example.org:3128' >"$ACME_PROXY_FILE"
+find_usable_certbot_lineage() { return 1; }
+unset HTTPS_PROXY https_proxy
+export NO_PROXY='*' no_proxy='*'
+verify_acme_http_path() { [[ -z "${HTTPS_PROXY:-}" && "$NO_PROXY" == '*' ]]; }
+timeout() {
+  echo "${HTTPS_PROXY:-direct}" >>"$T/routes"
+  if [[ -n "${HTTPS_PROXY:-}" ]]; then
+    [[ "$https_proxy" == "$HTTPS_PROXY" && -z "$NO_PROXY$no_proxy" ]] || exit 90
+  fi
+  [[ "${HTTPS_PROXY:-}" == http://c.example.org:3128 ]] && return 0
+  echo "ProxyError ${HTTPS_PROXY:-direct}"
+  return 1
+}
+request_letsencrypt_certificate certonly
+verify_acme_http_path
+""")
+        self.assertEqual((self.root / 'routes').read_text().split(),
+                         ['direct'] + [f'http://{c}.example.org:3128' for c in 'abc'])
+        self.assertNotIn('.example.org:3128', result.stdout + result.stderr)
+
+    def test_acme_malformed_proxy_file_is_never_executed(self):
+        self.shell(r"""
+ACME_PROXY_FILE="$T/proxies"
+require_trusted_root_file() { :; }
+stat() { echo '0:600'; }
+for entry in 'host:123;touch $T/bad' 'user:pass@host:3128' 'host:65536' 'host:0' '$(touch $T/bad)'; do
+  echo "$entry" >"$ACME_PROXY_FILE"
+  if (load_acme_proxies); then exit 89; fi
+done
+printf 'a:1\nb:2\nc:3\nd:4\n' >"$ACME_PROXY_FILE"
+if (load_acme_proxies); then exit 89; fi
+echo host:3128 >"$ACME_PROXY_FILE"
+stat() { echo '0:644'; }
+if (load_acme_proxies); then exit 89; fi
+[[ ! -e "$T/bad" ]]
+""")
+
+    def test_acme_dns_retries_preserve_arguments_and_skip_http(self):
+        result = self.shell(r"""
+BACKUP_DIR="$T"
+XHTTP_DOMAIN=node.example.com
+load_acme_proxies() { exit 89; }
+verify_acme_http_path() { exit 89; }
+find_usable_certbot_lineage() { return 1; }
+certbot_family_supported() { return 0; }
+acme_directory_ready() { return 0; }
+run_certbot_attempt() {
+  [[ "$1" == 180s && -z "$2" && "$4" == certonly && "$5" == --dns-cloudflare ]] || exit 90
+  echo "${3:-normal}" >>"$T/family"
+  echo 'sensitive-dns-output'
+  [[ "$3" == 6 ]] && return 0
+  return 124
+}
+request_acme_certificate dns01 180s certonly --dns-cloudflare
+""")
+        self.assertEqual((self.root / 'family').read_text().split(), ['4', '6'])
+        self.assertNotIn('sensitive-dns-output', result.stdout + result.stderr)
+
+    def test_acme_family_preference_only_reorders_ca_answers(self):
+        self.shell(r"""
+cat >"$T/fixture.py" <<'PY'
+import socket, sys
+assert sys.argv[1:] == ["certonly", "--webroot"]
+fn = socket.getaddrinfo
+fn.__globals__["resolve"] = lambda *a, **k: [(socket.AF_INET6,), (socket.AF_INET,)]
+ca = "acme-v02.api.letsencrypt.org"
+assert fn(ca, 443) == [(socket.AF_INET,), (socket.AF_INET6,)]
+assert fn(ca, 80)[0][0] == socket.AF_INET6
+assert fn("node.example.org", 443)[0][0] == socket.AF_INET6
+PY
+timeout() {
+  [[ "$3 $4 $5" == '/usr/bin/python3 -I -c' && "$8" == /usr/bin/certbot ]]
+  python3 -I -c "$6" "$7" "$T/fixture.py" "${@:9}"
+}
+run_certbot_attempt 110s '' 4 certonly --webroot
+""")
+
+    def test_acme_direct_fallback_never_prefers_unreachable_family(self):
+        self.shell(r"""
+acme_directory_ready() { [[ "$1" == 4 ]]; }
+[[ "$(acme_direct_family 6)" == 4 && "$(acme_direct_family 4)" == 4 ]]
+acme_directory_ready() { [[ "$1" == 6 ]]; }
+[[ "$(acme_direct_family 4)" == 6 ]]
+acme_directory_ready() { return 1; }
+[[ -z "$(acme_direct_family 4)" ]]
+""")
+
+    def test_resume_tls_preserves_standard_input_and_disallows_update(self):
+        self.shell(r"""
+PANEL_IPS_INPUT=panel.example.com
+parse_args install --resume-tls
+standard_install_requested
+[[ "$RESUME_TLS" == 1 ]]
+if (parse_args update --resume-tls); then exit 90; fi
+""")
+
+    def test_resume_tls_reuses_only_verified_images_without_build(self):
+        fixture = r"""
+BACKUP_DIR="$T"
+parse_args install --resume-tls
+id_base="sha256:$(printf 'a%.0s' {1..64})"
+id_fixed="sha256:$(printf 'b%.0s' {1..64})"
+hash="$(printf 'c%.0s' {1..64})"
+mktemp() { mkdir -p "$T/build"; echo "$T/build"; }
+write_core_revocation_probe() { :; }
+core_fix_architecture() { echo amd64; }
+core_revocation_probe_image() {
+  echo "$1" >>"$T/probes"
+  echo '{}' >"$2"
+  if [[ "$1" == "$id_base" ]]; then return 42; fi
+  [[ "$1" == remnanode-hysteria-revoke:* ]]
+}
+docker() {
+  case "$*" in
+    *pull*|build*) echo UNEXPECTED_BUILD >&2; exit 92 ;;
+    'image inspect --format {{.Id}} remnanode-hysteria-revoke:'*) echo "$id_fixed" ;;
+    'image inspect --format {{.Id}} '*) echo "$id_base" ;;
+    *org.opencontainers.image.source*) echo https://github.com/remnawave/node ;;
+    *RepoDigests*) echo "ghcr.io/remnawave/node@$id_base" ;;
+    *Architecture*) echo amd64 ;;
+    *revocation.base*) echo "$id_base" ;;
+    *revocation.overlay*) echo "$CORE_FIX_OVERLAY_SHA256" ;;
+    *revocation.sha256*) echo "$hash" ;;
+    'image inspect remnanode-hysteria-revoke:'*) [[ "$scenario" != missing ]] ;;
+    'image inspect sha256:'*)
+      printf '[{"RootFS":{"Layers":["base"]}},{"RootFS":{"Layers":["%s","patch"]}}]' "$layer" ;;
+    'run '*xray*' version') echo 'Xray 26.7.28 (Xray) 5ca6f4b linux/amd64' ;;
+    'run '*sha256sum*) echo "$hash" ;;
+    *) echo UNEXPECTED_DOCKER >&2; exit 91 ;;
+  esac
+}
+select_tls_resume_image
+prepare_hysteria_revocation_guard
+[[ "$SELECTED_IMAGE_ID" == "$id_fixed" && "$CORE_REVOCATION_MODE" == patched-verified ]]
+"""
+        self.shell('scenario=reuse\nlayer=base\n' + fixture)
+        self.assertEqual(len((self.root / 'probes').read_text().splitlines()), 2)
+        missing = self.shell('scenario=missing\nlayer=base\n' + fixture, ok=False)
+        self.assertIn("Сборка отключена", missing.stderr)
+        tampered = self.shell('scenario=wrong\nlayer=other\n' + fixture, ok=False)
+        self.assertIn("Derived Node base layers changed", tampered.stderr)
+
+    def test_resume_tls_stopped_docker_only_after_empty_install_rollback(self):
+        self.shell(r"""
+PANEL_IPS_INPUT=panel.example.com
+BACKUP_ROOT="$T"
+ENV_FILE="$T/env"
+COMPOSE_FILE="$T/compose"
+STATE_FILE="$T/state"
+select_rollback_backup() { echo "$T"; }
+docker_uses_empty_default_root() { [[ "$empty" == 1 ]]; }
+docker() { [[ "$*" == "context show" ]] || exit 91; echo default; }
+systemctl() { [[ "$*" == 'is-active --quiet docker.service' ]] || exit 92; return 3; }
+printf 'HAD_CONTAINER=0\nWAS_RUNNING=0\n' >"$T/manifest.env"
+echo test >"$T/failed-node-root.tgz"
+echo test >"$T/core-revocation-selftest.json"
+empty=1
+if empty_docker_after_tls_rollback; then exit 93; fi
+touch "$T/certbot-http01.log"
+assert_local_docker_context
+[[ "$DEFER_DOCKER_START" == 1 ]]
+empty=0
+if empty_docker_after_tls_rollback; then exit 94; fi
+empty=1
+DRY_RUN=1
+if empty_docker_after_tls_rollback; then exit 95; fi
+DRY_RUN=0
+MODE=status
+if empty_docker_after_tls_rollback; then exit 96; fi
+MODE=install
+echo 'HAD_CONTAINER=1' >"$T/manifest.env"
+if empty_docker_after_tls_rollback; then exit 97; fi
+""")
 
     def test_unconfigured_node_stays_offline_and_preserves_receiver(self):
         self.shell("""

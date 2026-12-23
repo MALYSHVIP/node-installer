@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.18"
+INSTALLER_VERSION="4.1.19"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -113,6 +113,9 @@ NGINX_BOOTSTRAP_ENABLED="$NGINX_SITES_ENABLED_BOOTSTRAP"
 NGINX_ACME_ROOT="/var/www/remnanode-acme"
 CERT_DEPLOY_HOOK="/etc/letsencrypt/renewal-hooks/deploy/50-remnanode-tls"
 CERTBOT_DNS_CREDENTIALS="/etc/letsencrypt/cloudflare-remnanode.ini"
+ACME_PROXY_FILE="/etc/letsencrypt/remnanode-acme-proxies.conf"
+RESUME_TLS=0
+DEFER_DOCKER_START=0
 NGINX_CAPACITY_DROPIN="/etc/systemd/system/nginx.service.d/60-remnanode-capacity.conf"
 NGINX_LOCK_FILE="/run/lock/remnanode-nginx.lock"
 COVER_ROOT="/var/www/remnanode-cover"
@@ -521,6 +524,7 @@ Options:
   --backup PATH             Backup для команды rollback
   --advanced                Ручной выбор транспортов и подтверждение плана
   --dry-run                 Только проверить и показать план
+  --resume-tls              Продолжить после сбоя TLS без новой сборки ядра
   --yes                     Не задавать подтверждающие вопросы
   -h, --help                Показать справку
 
@@ -577,7 +581,7 @@ parse_args() {
   while [[ $# -gt 0 ]]; do
     # Keep confirmation for custom installations, especially host-wide options.
     case "$1" in
-      --panel-ip|--panel-ips|--dry-run) ;;
+      --panel-ip|--panel-ips|--dry-run|--resume-tls) ;;
       *) ADVANCED_INSTALL=1 ;;
     esac
     case "$1" in
@@ -769,6 +773,11 @@ parse_args() {
         shift 2
         ;;
       --advanced)
+        shift
+        ;;
+      --resume-tls)
+        [[ "$MODE" == install ]] || die "--resume-tls доступен только при установке."
+        RESUME_TLS=1
         shift
         ;;
       --dry-run)
@@ -1367,7 +1376,7 @@ detect_existing_secret() {
     value="$SECRET_INPUT"
   elif [[ -r "$ENV_FILE" ]]; then
     value="$(sed -n 's/^SECRET_KEY=//p' "$ENV_FILE" | first_line)"
-  elif command -v docker >/dev/null 2>&1 && docker inspect remnanode >/dev/null 2>&1; then
+  elif (( ! DEFER_DOCKER_START )) && command -v docker >/dev/null 2>&1 && docker inspect remnanode >/dev/null 2>&1; then
     value="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' remnanode 2>/dev/null | sed -n 's/^SECRET_KEY=//p' | first_line)"
   fi
 
@@ -1696,7 +1705,7 @@ preflight_host() {
     existing_node_mb="$(du -sm "$NODE_ROOT" 2>/dev/null | awk '{print $1}' || printf '0')"
     [[ "$existing_node_mb" =~ ^[0-9]+$ ]] || existing_node_mb=0
   fi
-  if command -v docker >/dev/null 2>&1 && docker inspect remnanode >/dev/null 2>&1; then
+  if (( ! DEFER_DOCKER_START )) && command -v docker >/dev/null 2>&1 && docker inspect remnanode >/dev/null 2>&1; then
     image_size_bytes="$(docker image inspect --format '{{.Size}}' "$(docker inspect --format '{{.Image}}' remnanode)" 2>/dev/null || printf '0')"
     [[ "$image_size_bytes" =~ ^[0-9]+$ ]] || image_size_bytes=0
     image_reserve_mb=$(((image_size_bytes + 1048575) / 1048576))
@@ -1712,7 +1721,7 @@ preflight_host() {
 
   backup_free_mb="$(free_mb_for_path "$BACKUP_ROOT" || printf '0')"
   opt_free_mb="$(free_mb_for_path "$NODE_ROOT" || printf '0')"
-  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  if (( ! DEFER_DOCKER_START )) && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     docker_root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || printf '/var/lib/docker')"
   fi
   docker_free_mb="$(free_mb_for_path "$docker_root" || printf '0')"
@@ -1739,12 +1748,13 @@ preflight_host() {
   if bool_true "$MANAGE_FIREWALL" && systemctl is-active --quiet firewalld.service 2>/dev/null; then
     die "Обнаружен активный firewalld. Отключите его или запустите с --no-firewall и настройте ${NODE_PORT}/tcp вручную."
   fi
-  if command -v docker >/dev/null 2>&1 && ! docker info >/dev/null 2>&1; then
+  if (( ! DEFER_DOCKER_START )) && command -v docker >/dev/null 2>&1 && ! docker info >/dev/null 2>&1; then
     die "Docker daemon недоступен. Не запускаю его в preflight: иначе можно запустить намеренно остановленные контейнеры. Проверьте Docker и запустите его вручную перед полным backup."
   fi
   if command -v ss >/dev/null 2>&1; then
     control_listener="$(ss -H -ltnp "( sport = :$NODE_PORT )" 2>/dev/null || true)"
     if [[ -n "$control_listener" ]]; then
+      (( ! DEFER_DOCKER_START )) || die "Control port $NODE_PORT занят при выключенном Docker."
       # The mere existence of a remnanode container does not make every
       # listener its own. In particular never firewall the host SSH port.
       node_pids="$(docker top remnanode -eo pid 2>/dev/null | awk 'NR>1 {print $1}' || true)"
@@ -1765,7 +1775,11 @@ print_plan() {
   printf '  mode:             %s\n' "$MODE"
   printf '  panel compatible: %s\n' "$PANEL_COMPAT_VERSION"
   printf '  node version:     %s\n' "$NODE_VERSION"
-  printf '  Hysteria revoke:  isolated TCP/UDP/VLESS self-test; automatic verified patch if needed\n'
+  if (( RESUME_TLS )); then
+    printf '  TLS resume:       local Docker images only, mandatory self-test, no kernel build\n'
+  else
+    printf '  Hysteria revoke:  isolated TCP/UDP/VLESS self-test; automatic verified patch if needed\n'
+  fi
   printf '  node port:        %s/tcp\n' "$NODE_PORT"
   printf '  panel sources:    %s\n' "$PANEL_IPS"
   printf '  firewall:         %s\n' "$MANAGE_FIREWALL"
@@ -2129,7 +2143,7 @@ create_backup() {
     chmod 0600 "$BACKUP_DIR/node-root.tgz"
   fi
 
-  if command -v docker >/dev/null 2>&1 && docker inspect remnanode >/dev/null 2>&1; then
+  if (( ! DEFER_DOCKER_START )) && command -v docker >/dev/null 2>&1 && docker inspect remnanode >/dev/null 2>&1; then
     had_container=1
     previous_image="$(docker inspect --format '{{.Config.Image}}' remnanode 2>/dev/null || true)"
     previous_image_id="$(docker inspect --format '{{.Image}}' remnanode 2>/dev/null || true)"
@@ -4911,6 +4925,12 @@ EOF
   systemctl reload nginx
 }
 
+certificate_matches_domain() {
+  # Some OpenSSL versions exit 0 even for "does NOT match certificate".
+  LC_ALL=C openssl x509 -in "$1" -noout -checkhost "$2" 2>/dev/null |
+    grep -Fx "Hostname $2 does match certificate" >/dev/null
+}
+
 tls_pair_usable_for_domain() {
   local cert="$1"
   local key="$2"
@@ -4926,7 +4946,7 @@ tls_pair_usable_for_domain() {
   key_public="$(openssl pkey -in "$key" -pubout -outform DER 2>/dev/null | \
     sha256sum | awk '{print $1}')" || return 1
   [[ -n "$cert_public" && "$cert_public" == "$key_public" ]] || return 1
-  [[ -z "$domain" ]] || openssl x509 -in "$cert" -noout -checkhost "$domain" >/dev/null 2>&1
+  [[ -z "$domain" ]] || certificate_matches_domain "$cert" "$domain"
 }
 
 find_usable_certbot_lineage() {
@@ -4992,7 +5012,7 @@ copy_tls_pair() {
   key_public="$(openssl pkey -in "$key" -pubout -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
   [[ -n "$cert_public" && "$cert_public" == "$key_public" ]] || die "TLS certificate и private key не образуют пару."
   if [[ -n "$XHTTP_DOMAIN" ]]; then
-    openssl x509 -in "$cert" -noout -checkhost "$XHTTP_DOMAIN" >/dev/null 2>&1 || \
+    certificate_matches_domain "$cert" "$XHTTP_DOMAIN" || \
       die "TLS certificate не подходит домену $XHTTP_DOMAIN."
   fi
 
@@ -5016,37 +5036,171 @@ copy_tls_pair() {
   ln -sfnT privkey.pem "$TLS_DIR/cert.key"
 }
 
-request_letsencrypt_certificate() {
-  local output="$BACKUP_DIR/certbot-http01.log" attempt=0 rc=0 delay=0
+acme_failure_kind() {
+  local output="$1" rc="$2"
+  # Inspect this Certbot invocation only. A timeout must not override a
+  # recorded rejection, bad challenge, certificate error or retry deadline.
+  if grep -Eiq 'rateLimited|too many (requests|failed|certificates|new orders)|(^|[^0-9])429([^0-9]|$)|retry.after|NXDOMAIN|no valid (A|AAAA)|Invalid response|Incorrect TXT|CAA (record|problem)|:[[:space:]]*caa([ :]|$)|CERTIFICATE_VERIFY_FAILED|SSLError|accountDoesNotExist|rejectedIdentifier|invalidContact' "$output"; then
+    printf stop
+  elif grep -Eiq 'Error finalizing order[[:space:]]*::[[:space:]]*authorizations? for these identifiers not found' "$output"; then
+    printf finalize
+  elif grep -Eiq 'unauthorized|forbidden|invalid authorization|invalid credentials' "$output"; then
+    printf stop
+  elif grep -Eiq '^[[:space:]]*Type:[[:space:]]+connection[[:space:]]*$|Error getting validation data|SERVFAIL|urn:ietf:params:acme:error:serverInternal' "$output"; then
+    printf validation
+  elif (( rc == 124 )) || grep -Eiq 'ConnectionError|ReadTimeout|ConnectTimeout|ProxyError|Read timed out|Connection (reset|timed out)|Temporary failure in name resolution' "$output"; then
+    printf transport
+  else
+    printf stop
+  fi
+}
 
-  # Capture only this invocation's output. Certbot's main log is shared with
-  # other certificates and can contain errors from unrelated renewals.
+load_acme_proxies() {
+  local line="" port=""
+  ACME_PROXIES=()
+  [[ -e "$ACME_PROXY_FILE" || -L "$ACME_PROXY_FILE" ]] || return 0
+  require_trusted_root_file "$ACME_PROXY_FILE"
+  [[ "$(stat -c '%u:%a' -- "$ACME_PROXY_FILE")" == 0:600 ]] || \
+    die "Файл $ACME_PROXY_FILE должен принадлежать root и иметь права 0600."
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="$(trim "$line")"
+    [[ -n "$line" && "$line" != '#'* ]] || continue
+    [[ "$line" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*:([1-9][0-9]{0,4})$ ]] || \
+      die "В $ACME_PROXY_FILE ожидается host:port без паролей, по одному на строку."
+    port="${BASH_REMATCH[1]}"
+    (( port <= 65535 && ${#ACME_PROXIES[@]} < 3 )) || \
+      die "Проверьте порты и количество прокси в $ACME_PROXY_FILE. Допустимо до трёх адресов."
+    ACME_PROXIES+=("http://$line")
+  done <"$ACME_PROXY_FILE"
+}
+
+certbot_family_supported() {
+  [[ "$(command -v certbot || true)" == /usr/bin/certbot && -x /usr/bin/python3 &&
+     -z "${https_proxy:-}${HTTPS_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ]] &&
+    head -n 1 /usr/bin/certbot | grep -E '^#![[:space:]]*/usr/bin/python3[[:space:]]*$' >/dev/null
+}
+
+acme_directory_ready() {
+  # A GET of the public directory creates neither an account nor an order.
+  curl -q "-$1" --noproxy '*' --proto '=https' -fs --connect-timeout 3 --max-time 6 \
+    https://acme-v02.api.letsencrypt.org/directory | grep -F '"newOrder"' >/dev/null
+}
+
+acme_direct_family() {
+  local preferred="$1" other=6
+  [[ "$preferred" == 4 ]] || other=4
+  if acme_directory_ready "$preferred"; then
+    printf '%s' "$preferred"
+  elif acme_directory_ready "$other"; then
+    printf '%s' "$other"
+  fi
+}
+
+run_certbot_attempt() {
+  local limit="$1" proxy="$2" family="$3"
+  shift 3
+  if [[ -n "$proxy" ]]; then
+    # Operator-owned CONNECT exit, scoped to this process. Certbot retains
+    # responsibility for the TLS handshake, trust store and hostname checks.
+    LC_ALL=C HTTPS_PROXY="$proxy" https_proxy="$proxy" NO_PROXY='' no_proxy='' \
+      timeout --kill-after=5s "$limit" certbot "$@"
+  elif [[ -n "$family" ]]; then
+    # Debian/Ubuntu's packaged entry point. Change only the order of the
+    # resolver's answers for the CA in this child. Keep both families, the
+    # original hostname, system DNS, and the original Certbot entry point.
+    LC_ALL=C timeout --kill-after=5s "$limit" /usr/bin/python3 -I -c '
+import runpy, socket, sys
+preferred = socket.AF_INET if sys.argv[1] == "4" else socket.AF_INET6
+resolve = socket.getaddrinfo
+def ordered(host, port, *args, **kwargs):
+    addresses = resolve(host, port, *args, **kwargs)
+    if host in ("acme-v02.api.letsencrypt.org", "acme-staging-v02.api.letsencrypt.org") and str(port) == "443":
+        return sorted(addresses, key=lambda a: a[0] != preferred)
+    return addresses
+socket.getaddrinfo = ordered
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+' "$family" /usr/bin/certbot "$@"
+  else
+    LC_ALL=C timeout --kill-after=5s "$limit" certbot "$@"
+  fi
+}
+
+request_acme_certificate() {
+  local method="$1" limit="$2" attempt=0 rc=0 delay kind="" recovered=""
+  local output="$BACKUP_DIR/certbot-$method.log" hint="" proxy="" family="" route=0 preferred=4
+  local -a ACME_PROXIES=()
+  shift 2
+  CERTBOT_LINEAGE_DIR=""
+  # Never route a DNS provider's API calls through an HTTP-01 exit.
+  if [[ "$method" == http01 ]]; then
+    load_acme_proxies
+  fi
   install -m 0600 /dev/null "$output"
-  for delay in 0 15 45; do
+  for delay in 0 15 45 90; do
     ((attempt+=1))
     if (( delay > 0 )); then
-      warn "Временный сбой ACME. Следующая попытка $attempt/3 через ${delay} с."
+      warn "Временный сбой ACME ($kind). Следующая попытка $attempt/4 через $delay с."
       sleep "$delay"
-      verify_acme_http_path
+      recovered="$(find_usable_certbot_lineage "$XHTTP_DOMAIN" || true)"
+      if [[ -n "$recovered" ]]; then
+        CERTBOT_LINEAGE_DIR="$recovered"
+        log "Найден выпущенный сертификат. Повторный заказ не требуется."
+        return 0
+      fi
+      if [[ "$method" == http01 ]]; then
+        verify_acme_http_path
+      fi
+      if [[ "$kind" == transport ]]; then
+        ((route+=1))
+        proxy="${ACME_PROXIES[route-1]:-}"
+        if [[ -n "$proxy" ]]; then
+          log "ACME использует резервный прокси №$route."
+        elif [[ "$family" == 4 ]]; then
+          preferred=6
+        else
+          preferred=4
+        fi
+      fi
     fi
-    if LC_ALL=C timeout --kill-after=5s 110s certbot "$@" </dev/null >"$output" 2>&1; then
-      cat "$output"
+    if [[ -z "$proxy" ]] && certbot_family_supported; then
+      family="$(acme_direct_family "$preferred")"
+      if [[ -n "$family" ]]; then
+        log "API Let’s Encrypt ответил по IPv$family. Использую этот маршрут первым."
+      fi
+    fi
+    if run_certbot_attempt "$limit" "$proxy" "$family" "$@" </dev/null >"$output" 2>&1; then
+      log "Certbot завершил запрос $method с попытки $attempt/4."
       return 0
     else
       rc=$?
     fi
-    cat "$output" >&2
-    # Do not retry invalid DNS, a wrong challenge response, or rate limits.
-    if (( attempt == 3 )) || { (( rc != 124 )) && ! grep -Eiq \
-      '^[[:space:]]*Type:[[:space:]]+connection[[:space:]]*$|Error getting validation data|SERVFAIL|urn:ietf:params:acme:error:serverInternal|ConnectionError|ReadTimeout' "$output"; }; then
+    # Logs can contain proxy or DNS provider details. Keep them root-only.
+    install -m 0600 "$output" "$BACKUP_DIR/certbot-$method.attempt-$attempt.log"
+    kind="$(acme_failure_kind "$output" "$rc")"
+    if [[ "$kind" == stop ]] || (( attempt == 4 )); then
       break
     fi
   done
-  die "TLS для $XHTTP_DOMAIN не выпущен. Для HTTP-01 нужен доступ извне на TCP/80 к /.well-known/acme-challenge/. Сверьте A/AAAA и firewall провайдера. Вывод Certbot: $output."
+  case "$kind" in
+    finalize) hint="Центр сертификации не нашёл авторизацию при завершении заказа." ;;
+    transport) hint="Проверьте исходящий HTTPS к API центра сертификации." ;;
+    validation)
+      if [[ "$method" == http01 ]]; then
+        hint="Проверьте A/AAAA и доступ извне на TCP/80 к /.well-known/acme-challenge/."
+      else
+        hint="Проверьте доступность TXT-записи DNS-01."
+      fi ;;
+    *) hint="Проверьте ответ Certbot и ограничения выпуска перед повторным запуском." ;;
+  esac
+  die "TLS для $XHTTP_DOMAIN не выпущен. $hint Журнал Certbot: $output. Для установки без новой сборки используйте install --resume-tls."
+}
+
+request_letsencrypt_certificate() {
+  request_acme_certificate http01 110s "$@"
 }
 
 request_dns_certificate() {
-  local output="$BACKUP_DIR/certbot-dns01.log"
   require_trusted_root_file "$CERTBOT_DNS_CREDENTIALS"
   [[ "$(stat -c '%u:%a' -- "$CERTBOT_DNS_CREDENTIALS")" == 0:600 ]] || \
     die "Файл $CERTBOT_DNS_CREDENTIALS должен принадлежать root и иметь права 0600."
@@ -5054,12 +5208,9 @@ request_dns_certificate() {
     ! grep -Eq '^[[:space:]]*dns_cloudflare_(email|api_key)[[:space:]]*=' "$CERTBOT_DNS_CREDENTIALS" || \
     die "В $CERTBOT_DNS_CREDENTIALS нужен ограниченный Cloudflare API Token."
   apt_retry install -y --no-install-recommends python3-certbot-dns-cloudflare
-  install -m 0600 /dev/null "$output"
-  if ! LC_ALL=C timeout --kill-after=5s 180s certbot "$@" --dns-cloudflare \
-      --dns-cloudflare-credentials "$CERTBOT_DNS_CREDENTIALS" \
-      --dns-cloudflare-propagation-seconds 60 </dev/null >"$output" 2>&1; then
-    die "Не удалось выпустить TLS для $XHTTP_DOMAIN через DNS-01. Проверьте права токена на DNS зоны и журнал $output."
-  fi
+  request_acme_certificate dns01 180s "$@" --dns-cloudflare \
+    --dns-cloudflare-credentials "$CERTBOT_DNS_CREDENTIALS" \
+    --dns-cloudflare-propagation-seconds 60
   log "Let's Encrypt: сертификат для $XHTTP_DOMAIN выпущен через DNS-01."
 }
 
@@ -5110,7 +5261,7 @@ obtain_or_copy_certificate() {
     verify_acme_http_path
     request_letsencrypt_certificate "${certbot_args[@]}" --webroot -w "$NGINX_ACME_ROOT"
   fi
-  le_dir="/etc/letsencrypt/live/$XHTTP_DOMAIN"
+  le_dir="${CERTBOT_LINEAGE_DIR:-/etc/letsencrypt/live/$XHTTP_DOMAIN}"
   tls_pair_usable_for_domain "$le_dir/fullchain.pem" "$le_dir/privkey.pem" "$XHTTP_DOMAIN" || \
     die "Certbot завершился, но не создал пригодный certificate для $XHTTP_DOMAIN."
   copy_tls_pair "$le_dir/fullchain.pem" "$le_dir/privkey.pem"
@@ -5149,7 +5300,8 @@ fi
 [[ "\$SRC" == /etc/letsencrypt/live/* ]]
 
 openssl x509 -in "\$SRC/fullchain.pem" -checkend $TLS_MIN_VALID_SECONDS -noout >/dev/null
-openssl x509 -in "\$SRC/fullchain.pem" -checkhost "\$DOMAIN" -noout >/dev/null
+LC_ALL=C openssl x509 -in "\$SRC/fullchain.pem" -checkhost "\$DOMAIN" -noout |
+  grep -Fx "Hostname \$DOMAIN does match certificate" >/dev/null
 openssl pkey -in "\$SRC/privkey.pem" -noout >/dev/null
 cert_public="\$(openssl x509 -in "\$SRC/fullchain.pem" -pubkey -noout | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | awk '{print \$1}')"
 key_public="\$(openssl pkey -in "\$SRC/privkey.pem" -pubout -outform DER 2>/dev/null | sha256sum | awk '{print \$1}')"
@@ -6128,6 +6280,24 @@ refresh_dns_reflection_guard_runtime() {
     die "DNS reflection guard не смог обновить allowlist после старта remnanode."
 }
 
+select_tls_resume_image() {
+  local image="" id="" source_label="" digest=""
+  [[ -z "$NODE_IMAGE_INPUT" ]] || die "--resume-tls требует штатный образ RemnaNode."
+  for image in "ghcr.io/remnawave/node:$NODE_VERSION" "remnawave/node:$NODE_VERSION"; do
+    id="$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null)" || continue
+    [[ "$id" =~ ^sha256:[a-f0-9]{64}$ ]] || continue
+    source_label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.source"}}' "$id")" || continue
+    [[ "$source_label" == https://github.com/remnawave/node ]] || continue
+    digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$id")" || continue
+    grep -Eq '^((ghcr\.io|docker\.io)/)?remnawave/node@sha256:[a-f0-9]{64}$' <<<"$digest" || continue
+    SELECTED_IMAGE="$image"
+    SELECTED_IMAGE_ID="$id"
+    log "Продолжаю установку с локальным образом $image. Повторная сборка отключена."
+    return 0
+  done
+  die "Нет локального официального образа RemnaNode $NODE_VERSION. Запустите обычную установку."
+}
+
 select_and_pull_image() {
   local -a candidates=()
   local image=""
@@ -6281,11 +6451,13 @@ prepare_hysteria_revocation_guard() {
   key="${NODE_VERSION}-${original_id#sha256:}-$arch-${CORE_FIX_OVERLAY_SHA256:0:12}"
   cached="remnanode-hysteria-revoke:${key:0:120}"
   if docker image inspect "$cached" >/dev/null 2>&1; then
+    log "Проверяю сохранённое ядро без повторной сборки."
     cache_label="$(docker image inspect --format '{{index .Config.Labels "io.tokervpn.revocation.base"}}' "$cached")"
     [[ "$cache_label" == "$original_id" ]] || die "Неверная provenance кешированного образа исправления."
     [[ "$(docker image inspect --format '{{index .Config.Labels "io.tokervpn.revocation.overlay"}}' "$cached")" == "$CORE_FIX_OVERLAY_SHA256" ]] || die "Неверный patch ID кешированного образа."
     binary_sha="$(docker image inspect --format '{{index .Config.Labels "io.tokervpn.revocation.sha256"}}' "$cached")"
   else
+    (( RESUME_TLS == 0 )) || die "Нет готового ядра для этой версии и архитектуры. Сборка отключена. Запустите обычную установку."
     available_mb="$(awk '/MemAvailable:/ {print int($2/1024)}' /proc/meminfo)"
     swap_free_mb="$(awk '/SwapFree:/ {print int($2/1024)}' /proc/meminfo)"
     [[ "$available_mb" =~ ^[0-9]+$ && "$swap_free_mb" =~ ^[0-9]+$ ]] || \
@@ -6350,14 +6522,14 @@ prepare_hysteria_revocation_guard() {
       install -m 0600 "$CORE_FIX_BUILD_DIR/image-build.log" "$BACKUP_DIR/core-revocation-image-build.log"
       die "Не удалось собрать производный образ с исправленным ядром."
     }
-    # Verify that the Node application itself and all its original layers remain intact.
-    docker image inspect "$original_id" "$cached" >"$CORE_FIX_BUILD_DIR/image-inspect.json"
-    python3 - "$CORE_FIX_BUILD_DIR/image-inspect.json" <<'PY'
+  fi
+  # Apply the same base layer check on both a cache hit and a fresh build.
+  docker image inspect "$original_id" "$cached" >"$CORE_FIX_BUILD_DIR/image-inspect.json"
+  python3 - "$CORE_FIX_BUILD_DIR/image-inspect.json" <<'PY'
 import json,sys
 base,fixed=json.load(open(sys.argv[1]))
 if fixed['RootFS']['Layers'][:-1]!=base['RootFS']['Layers']:raise SystemExit('Derived Node base layers changed')
 PY
-  fi
   [[ "$binary_sha" =~ ^[a-f0-9]{64}$ ]] || die "Нет доказанного checksum исправленного ядра."
   [[ "$(docker run --rm --network none --entrypoint sha256sum "$cached" /usr/local/bin/xray | awk '{print $1}')" == "$binary_sha" ]] || die "Checksum ядра образа не совпадает с метаданными."
   log "Проверяю готовый образ: три прогона TCP, UDP, нового подключения и VLESS."
@@ -7230,6 +7402,10 @@ run_install() {
     warn "Python 3/OpenSSL отсутствует: dry-run выполнил базовую проверку; строгая JSON/IP/PKI-проверка будет после установки зависимостей."
   fi
   preflight_host
+  if (( RESUME_TLS )); then
+    [[ -n "$XHTTP_DOMAIN" ]] || die "--resume-tls требует домен для TLS."
+    if (( ! DEFER_DOCKER_START )); then select_tls_resume_image; fi
+  fi
   print_plan
 
   if bool_true "$DRY_RUN"; then
@@ -7255,12 +7431,16 @@ run_install() {
   disable_unused_sctp
   install_port_guard
   ensure_docker
+  if (( RESUME_TLS && DEFER_DOCKER_START )); then select_tls_resume_image; fi
+  DEFER_DOCKER_START=0
   # The verified Hysteria patch is compiled before node files are rendered.
   # Low-memory VPSes therefore need their requested swap before this step.
   configure_small_swap
   validate_panel_ips_strict
   validate_secret_payload
-  select_and_pull_image
+  if (( ! RESUME_TLS )); then
+    select_and_pull_image
+  fi
   prepare_hysteria_revocation_guard
   render_node_files
   stop_legacy_units
@@ -7353,6 +7533,31 @@ except (BrokenPipeError, KeyboardInterrupt):
 ' "$ENV_FILE"
 }
 
+empty_docker_after_tls_rollback() {
+  # A clean install can leave the Docker *package* installed but stopped.
+  # Never activate the socket before backup, or guess about a custom root.
+  local latest="" manifest=""
+  [[ "$MODE" == install && -z "$BACKUP_REQUEST" && ! -e "$ENV_FILE" && ! -e "$COMPOSE_FILE" &&
+     ! -e "$STATE_FILE" && -d "$BACKUP_ROOT" && ! -L "$BACKUP_ROOT" ]] || return 1
+  bool_true "$DRY_RUN" && return 1
+  standard_install_requested || (( RESUME_TLS )) || return 1
+  latest="$(select_rollback_backup 2>/dev/null)" || return 1
+  manifest="$latest/manifest.env"
+  [[ -s "$latest/failed-node-root.tgz" && -s "$latest/core-revocation-selftest.json" &&
+     ( -f "$latest/certbot-http01.log" || -f "$latest/certbot-dns01.log" ) ]] || return 1
+  grep -Fxq 'HAD_CONTAINER=0' "$manifest" && grep -Fxq 'WAS_RUNNING=0' "$manifest" || return 1
+  docker_uses_empty_default_root
+}
+
+docker_uses_empty_default_root() {
+  local command_line="" containers="/var/lib/docker/containers"
+  [[ ! -e /etc/docker/daemon.json && ! -L /var/lib/docker && -d "$containers" && ! -L "$containers" ]] || return 1
+  command_line="$(systemctl show docker.service -p ExecStart --value)" || return 1
+  [[ "$command_line" == *'/usr/bin/dockerd '* && "$command_line" != *'--data-root'* &&
+     "$command_line" != *'--config-file'* && "$command_line" != *' -g'* ]] || return 1
+  find "$containers" -maxdepth 0 -empty -print | grep -Fxq "$containers"
+}
+
 assert_local_docker_context() {
   # Host-network mounts/firewall must never be combined with a remote daemon.
   [[ -z "${DOCKER_HOST:-}" || "${DOCKER_HOST:-}" == unix:///var/run/docker.sock ]] || \
@@ -7361,8 +7566,14 @@ assert_local_docker_context() {
   if command -v docker >/dev/null 2>&1; then
     [[ "$(docker context show 2>/dev/null)" == default ]] || die "Активен не default Docker context; переключите его вручную."
     # Even a READ request to docker.socket can start an inactive daemon.
-    systemctl is-active --quiet docker.service || \
-      die "Docker daemon остановлен. Запустите его вручную; installer не использует socket activation для preflight/status/dry-run."
+    if ! systemctl is-active --quiet docker.service; then
+      if empty_docker_after_tls_rollback; then
+        DEFER_DOCKER_START=1
+        log "Обнаружен откат установки TLS без контейнеров. Docker запустится после резервного копирования."
+      else
+        die "Docker daemon остановлен. Запустите его вручную; installer не использует socket activation для preflight/status/dry-run."
+      fi
+    fi
   fi
 }
 
