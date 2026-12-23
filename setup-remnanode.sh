@@ -5048,7 +5048,7 @@ acme_failure_kind() {
     printf stop
   elif grep -Eiq '^[[:space:]]*Type:[[:space:]]+connection[[:space:]]*$|Error getting validation data|SERVFAIL|urn:ietf:params:acme:error:serverInternal' "$output"; then
     printf validation
-  elif (( rc == 124 )) || grep -Eiq 'ConnectionError|ReadTimeout|ConnectTimeout|ProxyError|Read timed out|Connection (reset|timed out)|Temporary failure in name resolution' "$output"; then
+  elif (( rc == 124 )) || grep -Eiq 'ConnectionError|ReadTimeout|ConnectTimeout|ProxyError|Read timed out|Connection (reset|timed out|refused|aborted)|Network is unreachable|No route to host|Unable to connect to proxy|Temporary failure in name resolution' "$output"; then
     printf transport
   else
     printf stop

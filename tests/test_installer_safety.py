@@ -244,7 +244,11 @@ timeout() {
     [[ "$https_proxy" == "$HTTPS_PROXY" && -z "$NO_PROXY$no_proxy" ]] || exit 90
   fi
   [[ "${HTTPS_PROXY:-}" == http://c.example.org:3128 ]] && return 0
-  echo "ProxyError ${HTTPS_PROXY:-direct}"
+  case "${HTTPS_PROXY:-direct}" in
+    direct) echo 'Requesting https://acme-v02.api.letsencrypt.org/directory: Connection refused' ;;
+    http://a.example.org:3128) echo 'Network is unreachable' ;;
+    *) echo "ProxyError $HTTPS_PROXY" ;;
+  esac
   return 1
 }
 request_letsencrypt_certificate certonly
