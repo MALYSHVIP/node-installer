@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.19"
+INSTALLER_VERSION="4.1.20"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -6555,6 +6555,124 @@ verify_core_revocation_guard_runtime() {
   log "Runtime Hysteria guard: $CORE_REVOCATION_MODE; checksum подтверждён."
 }
 
+# Only the machine that owns the designated IPv4 should fetch or build this
+# overlay. Never infer ownership from DNS, PANEL_IP or a proxy's public IP.
+PROFILE_SCOPE_ADDRESS_SHA256="42e1b74a3f4074815507054cb782355af83c25f9b57923405915d08ea9a4e302"
+PROFILE_SCOPE_MODULE_SHA256="c47f93bc35244f9e9ed103f73b7defa64a4dcef25c9c0c5837744e6a22b6ecc6"
+PROFILE_SCOPE_BASE_SHA256="872939c73c2d09540e795bb320c18d1b30d7bf808da6262beaa6065cc714cee8"
+PROFILE_SCOPE_PATCHED_SHA256="7d401ce033c72c7aef0e8acda7aab1b9154b815160c4829ea8fb2626dea98642"
+
+profile_scope_target() {
+  local addresses="" family="" address="" digest=""
+  addresses="$(ip -o -4 addr show scope global)" || {
+    warn "Не удалось определить локальные IPv4. Сохраняю штатное сравнение профиля."
+    return 1
+  }
+  while read -r _ _ family address _; do
+    [[ "$family" == inet && -n "$address" ]] || continue
+    digest="$(printf '%s' "${address%/*}" | sha256sum | awk '{print $1}')"
+    [[ "$digest" != "$PROFILE_SCOPE_ADDRESS_SHA256" ]] || return 0
+  done <<<"$addresses"
+  return 1
+}
+
+patch_profile_scope() {
+  # Bind only the base-hash decision to the effective profile. Capture before
+  # API injection, commit after a successful start. Keep native user checks.
+  python3 - "$1" "$PROFILE_SCOPE_BASE_SHA256" "$PROFILE_SCOPE_PATCHED_SHA256" <<'PY'
+import hashlib, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+raw = path.read_bytes()
+if hashlib.sha256(raw).hexdigest() != sys.argv[2]:
+    raise SystemExit("Unsupported RemnaNode bundle for local profile comparison")
+source = raw.decode()
+edits = [
+    ('case 6:return c=g.sent(),_=generate_api_config_generateApiConfig(',
+     'case 6:return c=g.sent(),this.internalService.profileScopeActive=null,'
+     'this.profileScopeCandidate=require("./tokervpn-profile-scope.cjs").capture(e),'
+     '_=generate_api_config_generateApiConfig('),
+    ('case 13:return this.isXrayOnline=!0,',
+     'case 13:return this.internalService.profileScopeActive=this.profileScopeCandidate,'
+     'this.logger.log(this.profileScopeCandidate?"[profile-scope] local profile comparison active":'
+     '"[profile-scope] native profile comparison"),this.isXrayOnline=!0,'),
+    ('this.internalService.isNeedRestartCore(e.internals.hashes)',
+     'this.internalService.isNeedRestartCore(e.internals.hashes,e)'),
+    ('function isNeedRestartCore(e){', 'function isNeedRestartCore(e,profileScopeRequest){'),
+    ('if(e.emptyConfig!==this.emptyConfigHash)return this.logger.warn("Detected changes in Xray Core base configuration"),!0;',
+     'if(e.emptyConfig!==this.emptyConfigHash){if(!require("./tokervpn-profile-scope.cjs").unchanged('
+     'this.profileScopeActive,profileScopeRequest))return this.logger.warn("Detected changes in Xray Core base configuration"),!0;'
+     'this.logger.log("[profile-scope] shared profile changed outside this node; checking users");}'),
+]
+for old, new in edits:
+    if source.count(old) != 1:
+        raise SystemExit("Unexpected RemnaNode restart logic")
+    source = source.replace(old, new)
+patched = source.encode()
+if hashlib.sha256(patched).hexdigest() != sys.argv[3]:
+    raise SystemExit("Patched RemnaNode checksum mismatch")
+path.write_bytes(patched)
+PY
+}
+
+prepare_profile_scope_image() {
+  profile_scope_target || return 0
+  local base="$SELECTED_IMAGE" base_id="$SELECTED_IMAGE_ID" image="" id="" key=""
+  local context="$STAGE_DIR/profile-image" module="tokervpn-profile-scope.cjs"
+  local -a isolated=(run --rm --network none --read-only --cap-drop ALL --security-opt=no-new-privileges)
+  [[ "$base_id" =~ ^sha256:[a-f0-9]{64}$ && "$CORE_REVOCATION_SHA256" =~ ^[a-f0-9]{64}$ ]] ||
+    die "Для сравнения профиля требуется проверенный базовый образ."
+  key="$(printf '%s\n' "$base_id" "$PROFILE_SCOPE_PATCHED_SHA256" "$PROFILE_SCOPE_MODULE_SHA256" | sha256sum | awk '{print $1}')"
+  image="remnanode-profile-scope:$key"
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+    (( RESUME_TLS == 0 )) || die "Нет локального образа сравнения профиля. Запустите обычную установку."
+    # This directory never contains the node secret or any runtime config.
+    mkdir -m 0700 "$context"
+    timeout 30 docker "${isolated[@]}" --entrypoint cat "$base_id" /opt/app/dist/main.js >"$context/main.js"
+    patch_profile_scope "$context/main.js"
+    fetch_verified_module "$module" "$context/$module" "$PROFILE_SCOPE_MODULE_SHA256"
+    chmod 0755 "$context/main.js"
+    chmod 0644 "$context/$module"
+    [[ "$(docker image inspect --format '{{.Id}}' "$base")" == "$base_id" ]] ||
+      die "Базовый образ изменился до сборки локального сравнения профиля."
+    printf 'FROM %s\nCOPY main.js %s /opt/app/dist/\n' "$base" "$module" >"$context/Dockerfile"
+    docker build --network none --pull=false -t "$image" "$context"
+  fi
+  id="$(docker image inspect --format '{{.Id}}' "$image")"
+  [[ "$id" =~ ^sha256:[a-f0-9]{64}$ ]] || die "Не удалось проверить ID образа сравнения профиля."
+  docker image inspect "$base_id" "$id" >"$STAGE_DIR/profile-images.json"
+  python3 - "$STAGE_DIR/profile-images.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    base, scoped = json.load(f)
+if scoped['RootFS']['Layers'][:-1] != base['RootFS']['Layers'] or scoped['Config'] != base['Config']:
+    raise SystemExit("Local profile image changed base layers or container settings")
+PY
+  # Verify the exact same artifacts on a cold install and a cache hit.
+  printf '%s  %s\n' "$PROFILE_SCOPE_PATCHED_SHA256" /opt/app/dist/main.js \
+    "$PROFILE_SCOPE_MODULE_SHA256" "/opt/app/dist/$module" "$CORE_REVOCATION_SHA256" /usr/local/bin/xray |
+    timeout 30 docker "${isolated[@]}" -i --entrypoint sha256sum "$id" -c -
+  timeout 30 docker "${isolated[@]}" --entrypoint node "$id" --check /opt/app/dist/main.js
+  timeout 30 docker "${isolated[@]}" --entrypoint node "$id" -e \
+    'const s=require("/opt/app/dist/tokervpn-profile-scope.cjs"); if(s.capture({})!==null || s.unchanged(null,{})) process.exit(1)'
+  SELECTED_IMAGE="$image"
+  SELECTED_IMAGE_ID="$id"
+  log "Локальное сравнение профиля подготовлено. Активация зависит от UUID ноды и параметров входа."
+}
+
+report_profile_scope() {
+  [[ "$SELECTED_IMAGE" == remnanode-profile-scope:* ]] || return 0
+  local last=""
+  last="$(docker logs --since "$1" --tail 1000 remnanode 2>&1 |
+    grep -F '[profile-scope]' | tail -n 1 || true)"
+  case "$last" in
+    *"local profile comparison active"*|*"shared profile changed outside this node"*)
+      log "Локальное сравнение профиля активно. Изменения посторонних маршрутов не требуют перезапуска Xray." ;;
+    *"native profile comparison"*)
+      warn "Параметры ноды или входа отличаются. Действует штатное сравнение профиля." ;;
+    *) warn "Образ сравнения профиля установлен. Активация по журналу пока не подтверждена." ;;
+  esac
+}
+
 tokervpn_ip_checks_enabled() {
   # Use the installation mode and the local policy instead of an operator IP.
   [[ "$MONITOR_READY" == 1 || "$STANDARD_INSTALL" == 1 || -f "$NODE_ROOT/$IP_CHECKS_MODULE" ]]
@@ -6566,6 +6684,7 @@ render_node_files() {
 
   STAGE_DIR="$(mktemp -d /tmp/remnanode-stage.XXXXXX)"
   chmod 0700 "$STAGE_DIR"
+  prepare_profile_scope_image
 
   if tokervpn_ip_checks_enabled; then
     fetch_verified_module "$IP_CHECKS_MODULE" "$STAGE_DIR/$IP_CHECKS_MODULE" "$IP_CHECKS_SHA256"
@@ -7122,6 +7241,7 @@ PY
 
   verify_profile_transports
   verify_hysteria_cover_contract
+  report_profile_scope "$started_before"
 
   log "Node verification OK: $xray_version; restart_count=$restarts_before"
   if (( PROFILE_VERIFIED == 0 )); then

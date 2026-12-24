@@ -16,6 +16,8 @@ jobs:
           sudo apt-get install -y nftables iptables iproute2 php-cli openssl util-linux psmisc python3-yaml
       - name: Validate installer, prompts, PKI and isolated firewall traffic
         run: sudo bash tests/run_checks.sh
+      - name: Verify the local profile image on an isolated Docker runner
+        run: bash tests/test_profile_scope.sh --docker
       - name: Ubuntu 26.04 sudo-rs interactive input
         run: |
           docker run --rm --cpus=1 --memory=1g --pids-limit=256 \
