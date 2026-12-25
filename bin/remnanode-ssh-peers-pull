@@ -46,7 +46,7 @@ def https(*args, input_bytes=None, timeout=16):
     last_error = None
     for attempt in range(1, 4):
         try:
-            return run('curl', '-4', '-fsS', '--proto', '=https',
+            return run('curl', '-q', '-4', '-fsS', '--proto', '=https',
                        '--proto-redir', '=https', '--tlsv1.2', '--max-filesize', '65536',
                        '--connect-timeout', '7', '--max-time', '12',
                        *args, input_bytes=input_bytes, timeout=timeout)
@@ -395,25 +395,89 @@ def enroll(raw=None):
     print('ENROLLED ip=' + ip)
 
 
-def install_hooks():
-    if not PUBLIC_KEY.exists():
+# Unauthenticated delivery of *public data only*. Require an exact, pinned file
+# before contacting its HTTPS origin or using any local identity.
+SITE_SHA256 = '0f3edd48c917840fedcead9cc1d47c288e6fb304a3d64e66c783445536e43163'
+PANEL_SHA256 = '98e51c398ad68fe7e319947e8a5863875f4eb3aa134eda4f4bb5679b9aa8947a'
+
+
+def check_panel(panel):
+    if (MASTER_MODE.exists() or str(ipaddress.IPv4Address(panel)) != panel or
+            hashlib.sha256(panel.encode()).hexdigest() != PANEL_SHA256):
+        raise ValueError('automatic discovery unavailable for this panel')
+
+
+def discover(panel):
+    check_panel(panel)
+    if SITE_FILE.exists() or SITE_FILE.is_symlink():
+        load_site()
+        return
+    descriptor = run('curl', '-q', '-4', '-fsS', '--proto', '=http', '--noproxy', '*',
+                     '--max-filesize', '1024', '--connect-timeout', '5', '--max-time', '10',
+                     'http://' + panel + '/.well-known/acme-challenge/node-monitor-v1.txt',
+                     timeout=14)
+    if hashlib.sha256(descriptor).hexdigest() != SITE_SHA256:
+        raise ValueError('untrusted monitor descriptor')
+    if not SITE_FILE.exists() and not SITE_FILE.is_symlink():
+        atomic_write(SITE_FILE, descriptor)
+    load_site()
+
+
+def maintain(panel):
+    discover(panel)
+    ensure_public_key()
+    if not (TOKEN_FILE.is_file() and NODE_IP_FILE.is_file()):
+        enroll_local()
+    try:
+        sync()
+    except RuntimeError as err:
+        # A registered node can change IP. Retry only an authenticated denial,
+        # never re-enroll on a timeout, invalid signature or a stale manifest.
+        if not re.search(r'HTTP.*\b(401|403)\b|returned error: (401|403)\b', str(err)):
+            raise
+        enroll_local()
+        sync()
+
+
+def ensure_public_key():
+    if not PUBLIC_KEY.exists() and not PUBLIC_KEY.is_symlink():
         atomic_write(PUBLIC_KEY, PUBLIC_KEY_PEM, 0o644)
     trusted_file(PUBLIC_KEY)
     if hashlib.sha256(PUBLIC_KEY.read_bytes()).hexdigest() != PUBLIC_KEY_SHA256:
         raise ValueError('untrusted signing public key')
+
+
+def require_registration():
     if not TOKEN_FILE.exists() or not NODE_IP_FILE.exists():
         raise ValueError('node token and IP must be provisioned before enabling pull')
     node_identity()
+    write_hooks('sync')
+
+
+def install_hooks():
+    ensure_public_key()
+    require_registration()
+
+
+def install_auto(panel):
+    check_panel(panel)
+    if SITE_FILE.exists() or SITE_FILE.is_symlink():
+        load_site()
+    # Install the retry path before the first network request.
+    write_hooks('maintain ' + panel)
+
+
+def write_hooks(action):
     service = Path('/etc/systemd/system/remnanode-ssh-peers-pull.service')
     timer = Path('/etc/systemd/system/remnanode-ssh-peers-pull.timer')
-    service.write_text('''[Unit]
+    service.write_text(f'''[Unit]
 Description=Pull and verify signed SSH peer list
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/remnanode-ssh-peers-pull sync
+ExecStart=/usr/local/sbin/remnanode-ssh-peers-pull {action}
 TimeoutStartSec=240
 ''')
     timer.write_text('''[Unit]
@@ -421,7 +485,8 @@ Description=Regular signed SSH peer list retrieval
 
 [Timer]
 OnBootSec=20s
-OnUnitActiveSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=2s
 RandomizedDelaySec=3s
 Unit=remnanode-ssh-peers-pull.service
 
@@ -432,18 +497,21 @@ WantedBy=timers.target
     run('systemctl', 'enable', '--now', 'remnanode-ssh-peers-pull.timer')
 
 
+def enroll_local():
+    # Keep the private key local. Never source the env file.
+    trusted_file(NODE_ENV)
+    if NODE_ENV.stat().st_mode & 0o077:
+        raise ValueError('unsafe node env permissions')
+    keys = [line.split(b'=', 1)[1] for line in NODE_ENV.read_bytes().splitlines()
+            if line.startswith(b'SECRET_KEY=')]
+    if len(keys) != 1 or not keys[0]:
+        raise ValueError('missing or ambiguous node identity')
+    enroll(keys[0])
+
+
 def activate():
-    # A private provisioning tool can supply the site file after installation.
-    # Do not import shell variables or pass the secret on the command line.
     if not (TOKEN_FILE.is_file() and NODE_IP_FILE.is_file()):
-        trusted_file(NODE_ENV)
-        if NODE_ENV.stat().st_mode & 0o077:
-            raise ValueError('unsafe node env permissions')
-        keys = [line.split(b'=', 1)[1] for line in NODE_ENV.read_bytes().splitlines()
-                if line.startswith(b'SECRET_KEY=')]
-        if len(keys) != 1 or not keys[0]:
-            raise ValueError('missing or ambiguous node identity')
-        enroll(keys[0])
+        enroll_local()
     install_hooks()
     sync()
 
@@ -451,6 +519,10 @@ def activate():
 def main():
     if os.geteuid():
         raise PermissionError('root required')
+    if len(sys.argv) == 3 and sys.argv[1] in ('install-auto', 'maintain'):
+        action = install_auto if sys.argv[1] == 'install-auto' else maintain
+        action(sys.argv[2])
+        return
     if len(sys.argv) != 2:
         raise ValueError('usage: remnanode-ssh-peers-pull sync|install-hooks|enroll|activate')
     load_site()

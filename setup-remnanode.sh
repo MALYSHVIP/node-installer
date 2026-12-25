@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.22"
+INSTALLER_VERSION="4.1.23"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -84,6 +84,7 @@ SSH_PEERS_TOKEN="/etc/remnanode/ssh-peers-token"
 SSH_PEERS_NODE_IP="/etc/remnanode/ssh-peers-node-ip"
 MONITOR_SITE="/etc/remnanode-monitor.conf"
 MONITOR_READY=0
+MONITOR_AUTO_PANEL=""
 MONITOR_ADMIN_IP=""
 DNS_REFLECTION_GUARD_SCRIPT="/usr/local/sbin/remnanode-dns-reflection-guard.sh"
 DNS_REFLECTION_GUARD_SERVICE="/etc/systemd/system/remnanode-dns-reflection-guard.service"
@@ -2026,7 +2027,7 @@ backup_system_paths() {
     "$SSH_PEERS_SCRIPT" "$SSH_PEERS_FILE" "$SSH_PEERS_SERVICE" "$SSH_PEERS_NETWORKS_SCRIPT" \
     "$SSH_PEERS_OUTBOUND_DROPIN" "$SSH_PEERS_SPAMHAUS_DROPIN" \
     "$SSH_PEERS_PULL_SCRIPT" "$SSH_PEERS_PULL_SERVICE" "$SSH_PEERS_PULL_TIMER" \
-    "$SSH_PEERS_PUBLIC_KEY" "$SSH_PEERS_TOKEN" "$SSH_PEERS_NODE_IP" \
+    "$MONITOR_SITE" "$SSH_PEERS_PUBLIC_KEY" "$SSH_PEERS_TOKEN" "$SSH_PEERS_NODE_IP" \
     "$DNS_REFLECTION_GUARD_SCRIPT" "$DNS_REFLECTION_GUARD_SERVICE" \
     "$BITTORRENT_GUARD_SCRIPT" "$BITTORRENT_GUARD_SERVICE" \
     /usr/local/sbin/remnanode-bittorrent-guard.sh /etc/systemd/system/remnanode-bittorrent-guard.service \
@@ -2255,7 +2256,7 @@ remove_known_current_files_for_rollback() {
     "$SSH_PEERS_SCRIPT" "$SSH_PEERS_FILE" "$SSH_PEERS_SERVICE" "$SSH_PEERS_NETWORKS_SCRIPT" \
     "$SSH_PEERS_OUTBOUND_DROPIN" "$SSH_PEERS_SPAMHAUS_DROPIN" \
     "$SSH_PEERS_PULL_SCRIPT" "$SSH_PEERS_PULL_SERVICE" "$SSH_PEERS_PULL_TIMER" \
-    "$SSH_PEERS_PUBLIC_KEY" "$SSH_PEERS_TOKEN" "$SSH_PEERS_NODE_IP" \
+    "$MONITOR_SITE" "$SSH_PEERS_PUBLIC_KEY" "$SSH_PEERS_TOKEN" "$SSH_PEERS_NODE_IP" \
     "$DNS_REFLECTION_GUARD_SCRIPT" "$DNS_REFLECTION_GUARD_SERVICE" \
     "$BITTORRENT_GUARD_SCRIPT" "$BITTORRENT_GUARD_SERVICE" \
     /usr/local/sbin/remnanode-bittorrent-guard.sh /etc/systemd/system/remnanode-bittorrent-guard.service \
@@ -4465,12 +4466,42 @@ disable_unused_sctp() {
   [[ "$(modprobe -n -v sctp)" == *'/bin/false'* ]] || die "Не подтверждён запрет автозагрузки SCTP."
 }
 
+select_monitor_panel() {
+  local panel="" digest=""
+  MONITOR_AUTO_PANEL=""
+  [[ "$STANDARD_INSTALL" == 1 && ! -e /etc/monitor-ssh-peers/master-mode ]] || return 0
+  # Preserve earlier private receivers that already have a token and no site file.
+  if [[ "$MONITOR_READY" != 1 && -s "$SSH_PEERS_TOKEN" && -e "$SSH_PEERS_PULL_SCRIPT" ]]; then
+    grep -q '^def install_auto(panel):' "$SSH_PEERS_PULL_SCRIPT" || return 0
+  fi
+  for panel in $PANEL_IPS; do
+    digest="$(printf %s "$panel" | sha256sum | awk '{print $1}')"
+    if [[ "$digest" == '98e51c398ad68fe7e319947e8a5863875f4eb3aa134eda4f4bb5679b9aa8947a' ]]; then
+      MONITOR_AUTO_PANEL="$panel"
+      return 0
+    fi
+  done
+}
+
+activate_monitor_sync() {
+  [[ -n "$MONITOR_AUTO_PANEL" ]] || return 0
+  "$SSH_PEERS_PULL_SCRIPT" install-auto "$MONITOR_AUTO_PANEL"
+  systemctl is-enabled --quiet remnanode-ssh-peers-pull.timer
+  systemctl is-active --quiet remnanode-ssh-peers-pull.timer
+  if timeout 245 systemctl start remnanode-ssh-peers-pull.service; then
+    log "Мониторинг подтвердил применение подписанного списка SSH."
+  else
+    warn "Мониторинг пока не подтвердил список SSH. Повторные запросы включены, текущие ограничения сохранены."
+  fi
+}
+
 install_ssh_peers_pull_module() {
+  select_monitor_panel
   install_verified_python_module monitor_peer_networks.py "$SSH_PEERS_NETWORKS_SCRIPT" 'eb6a1f99642ce06de8a6a187e105377f64148ce491551062acb46a71ea0127d6'
   install_verified_python_module remnanode-ssh-peers "$SSH_PEERS_SCRIPT" 'df8ecdf40758914fe220f443f784fdce0fc4a2a1d9fc1c143a1d931ac0246fc7'
   # Never replace a provisioned agent with an unconfigured one.
-  if [[ "$MONITOR_READY" == 1 || ! -e "$SSH_PEERS_PULL_SCRIPT" ]]; then
-    install_verified_python_module remnanode-ssh-peers-pull "$SSH_PEERS_PULL_SCRIPT" 'f986a0d5c19c9dc82b08d7e121656d18b3cb3c3f92258d5fe4822d8acccd4810'
+  if [[ -n "$MONITOR_AUTO_PANEL" || "$MONITOR_READY" == 1 || ! -e "$SSH_PEERS_PULL_SCRIPT" ]]; then
+    install_verified_python_module remnanode-ssh-peers-pull "$SSH_PEERS_PULL_SCRIPT" 'c4b110a66c6afa7c86be996e0f9814a171e76cfe6d2d02e5f560a5dfc42bb0e1'
   fi
   # Rebuild hooks/exemptions immediately after guard replacement. The current
   # signed generation may already be applied, so a timer tick alone is insufficient.
@@ -4479,6 +4510,7 @@ install_ssh_peers_pull_module() {
     "$SSH_PEERS_SCRIPT" install-hooks
     log "Сохраненный список разрешенных SSH-IP восстановлен."
   fi
+  [[ -z "$MONITOR_AUTO_PANEL" ]] || return 0
   if [[ "$MONITOR_READY" != 1 ]]; then
     warn "Нет локальных настроек мониторинга. Действующий агент и разрешения сохранены. Для новой ноды передайте файл настроек и выполните remnanode-ssh-peers-pull activate."
     return 0
@@ -7626,13 +7658,14 @@ run_install() {
   configure_log_hygiene_and_maintenance
   write_firewall
   configure_antiabuse_guards
-  # The receiver stays inactive until this node has an individual token.
+  # The automatic receiver starts after installation of the local identity.
   # The monitoring panel never logs into nodes to transfer the IP list.
   install_ssh_peers_pull_module
   write_cover_assets
   write_masked_bbr_contract
   configure_xhttp_module
   install_rendered_files
+  activate_monitor_sync
   configure_xhttp_socket_guard
   activate_node
   start_xhttp_socket_guard

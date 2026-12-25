@@ -1,0 +1,14 @@
+[Unit]
+Description=Reconcile cascade TCP/22 routes with the signed SSH inventory
+After=docker.service remnanode-ssh-peers-pull.service network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -I /etc/cascade-ssh/sync.py --apply
+TimeoutStartSec=30min
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/cascade-ssh
+NoNewPrivileges=yes

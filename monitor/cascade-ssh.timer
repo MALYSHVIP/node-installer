@@ -1,0 +1,8 @@
+[Unit]
+Description=Check cascade SSH routes after list and profile changes
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=45s
+AccuracySec=3s
+[Install]
+WantedBy=timers.target
