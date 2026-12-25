@@ -41,6 +41,39 @@ grep -Fq 'Unsupported RemnaNode bundle' "$STAGE_DIR/error"
   report_profile_scope start >"$STAGE_DIR/status" 2>&1
   grep -Fq 'штатное сравнение профиля' "$STAGE_DIR/status"
 )
+# Each entry must render exactly the module verified in the rollout.
+[[ "$(sha256sum bin/tokervpn-profile-multi.cjs | awk '{print $1}')" == "$PROFILE_SCOPE_MULTI_SHA256" ]]
+declare -A seen=() seen_pins=()
+while read -r address_hash pin checksum; do
+  [[ "$address_hash" =~ ^[a-f0-9]{64}$ && "$address_hash" != "$PROFILE_SCOPE_ADDRESS_SHA256" ]]
+  [[ "$pin" =~ ^[a-f0-9]{64}$ && "$checksum" =~ ^[a-f0-9]{64}$ ]]
+  [[ -z "${seen[$address_hash]:-}" && -z "${seen_pins[$pin]:-}" ]]
+  seen[$address_hash]=1
+  seen_pins[$pin]=1
+  [[ "$(sed "s/__NODE_PIN__/$pin/" bin/tokervpn-profile-multi.cjs | sha256sum | awk '{print $1}')" == "$checksum" ]]
+done < <(profile_scope_bindings)
+(( ${#seen[@]} > 0 ))
+
+# Exercise selection with an example address instead of any operator IP.
+test_hash="$(printf %s 192.0.2.15 | sha256sum | awk '{print $1}')"
+read -r _ test_pin test_checksum < <(profile_scope_bindings)
+profile_scope_bindings() { printf '%s %s %s\n' "$test_hash" "$test_pin" "$test_checksum"; }
+test_address=192.0.2.15
+profile_scope_target
+[[ "$PROFILE_SCOPE_PIN" == "$test_pin" ]]
+write_profile_scope_module "$STAGE_DIR/bound.cjs"
+[[ "$(sha256sum "$STAGE_DIR/bound.cjs" | awk '{print $1}')" == "$test_checksum" ]]
+if (
+  PROFILE_SCOPE_EXPECTED="$PROFILE_SCOPE_MODULE_SHA256"
+  write_profile_scope_module "$STAGE_DIR/bound.cjs"
+) 2>"$STAGE_DIR/error"; then exit 96; fi
+grep -Fq 'не совпадает с проверенной версией' "$STAGE_DIR/error"
+test_address=192.0.2.12
+if profile_scope_target; then exit 95; fi
+[[ -z "$PROFILE_SCOPE_PIN" && -z "$PROFILE_SCOPE_EXPECTED" ]]
+test_address=192.0.2.11
+profile_scope_target
+[[ -z "$PROFILE_SCOPE_PIN" && "$PROFILE_SCOPE_EXPECTED" == "$PROFILE_SCOPE_MODULE_SHA256" ]]
 echo "PASS profile scope selection, module pin and incompatible bundle refusal"
 
 # Optional integration on the disposable amd64 CI runner only.
@@ -53,7 +86,7 @@ CORE_REVOCATION_SHA256="$(docker run --rm --network none --cap-drop ALL --entryp
 base="$SELECTED_IMAGE"
 base_id="$SELECTED_IMAGE_ID"
 # Only synthetic data is rendered. No service is activated.
-rm -f "$STAGE_DIR/unknown.js" "$STAGE_DIR/error" "$STAGE_DIR/status"
+rm -f "$STAGE_DIR/bound.cjs" "$STAGE_DIR/profile-template.cjs" "$STAGE_DIR/unknown.js" "$STAGE_DIR/error" "$STAGE_DIR/status"
 rmdir "$STAGE_DIR"
 SECRET_VALUE=synthetic
 STANDARD_INSTALL=1
@@ -69,3 +102,21 @@ RESUME_TLS=1
 prepare_profile_scope_image
 [[ "$SELECTED_IMAGE_ID" == "$built" ]]
 echo "PASS verified cold build and reuse without rebuilding"
+
+# Verify another install from the same base with the multi-inbound variant.
+test_address=192.0.2.15
+SELECTED_IMAGE="$base"
+SELECTED_IMAGE_ID="$base_id"
+RESUME_TLS=0
+STAGE_DIR="$STAGE_DIR/multi"
+mkdir -m 0700 "$STAGE_DIR"
+prepare_profile_scope_image
+[[ "$PROFILE_SCOPE_PIN" == "$test_pin" && "$SELECTED_IMAGE_ID" != "$built" ]]
+multi_id="$SELECTED_IMAGE_ID"
+SELECTED_IMAGE="$base"
+SELECTED_IMAGE_ID="$base_id"
+RESUME_TLS=1
+prepare_profile_scope_image
+[[ "$SELECTED_IMAGE_ID" == "$multi_id" ]]
+STAGE_DIR="$(dirname "$STAGE_DIR")"
+echo "PASS verified multi-inbound image and reuse"

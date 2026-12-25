@@ -83,3 +83,86 @@ test('all local dependencies and unsupported configurations retain native restar
     assert.equal(scope.unchanged(active, request), false, String(edit));
   }
 });
+
+const multiPath = join(__dirname, '../bin/tokervpn-profile-multi.cjs');
+const multiSource = fs.readFileSync(multiPath, 'utf8');
+const multiRequest = structuredClone(profile);
+const config = multiRequest.xrayConfig;
+config.inbounds.push({tag:'second', protocol:'vless', settings:{clients:[]}},
+                     {tag:'bridge', protocol:'shadowsocks', settings:{clients:[{id:'one'}]}});
+config.routing.rules.push({inboundTag:['second'], outboundTag:'second-exit'});
+config.outbounds.push({tag:'second-exit', protocol:'vless', settings:{port:9001}});
+multiRequest.internals.hashes.inbounds.push({tag:'second',hash:'second-group'});
+const multiPin = createHash('sha256').update(JSON.stringify(['test-node',['bridge','local','second']])).digest('hex');
+const multiCopy = {exports:{}};
+runInNewContext(multiSource.replace('__NODE_PIN__',multiPin),{module:multiCopy,require});
+const multi = multiCopy.exports;
+const start = multi.capture(multiRequest);
+
+test('multi-inbound scope stays bound to its node and exact tag set', () => {
+  assert.match(start,/^[0-9a-f]{64}$/);
+  assert.equal(require(multiPath).capture(multiRequest), null);
+  const x = structuredClone(multiRequest);
+  x.xrayConfig.inbounds.pop();
+  assert.equal(multi.capture(x),null);
+  const y = structuredClone(multiRequest);
+  y.internals.metadata.uuid = 'other';
+  assert.equal(multi.capture(y),null);
+  const z = structuredClone(multiRequest);
+  z.xrayConfig.inbounds[1].tag='local';
+  assert.equal(multi.capture(z), null);
+  assert.equal(multi.unchanged(null,multiRequest), false);
+});
+
+test('each local inbound, static account, priority, DNS and dependency matters', () => {
+  for (const edit of [
+    c=>c.inbounds[0].port++,
+    c=>c.inbounds[1].streamSettings={network:'xhttp'},
+    c=>c.inbounds[2].settings.clients[0].id='changed',
+    c=>c.outbounds.at(-1).settings.port++,
+    c=>c.routing.rules[0].inboundTag.push('second'),
+    c=>c.routing.rules[2].outboundTag='drop',
+    c=>c.routing.rules.reverse(),
+    c=>c.outbounds[0].protocol='freedom',
+    c=>c.outbounds[1].proxySettings={tag:'foreign'},
+    c=>c.outbounds[1].streamSettings={sockopt:{dialerProxy:'foreign'}},
+    c=>c.routing.rules[0].inboundTag=['regexp:.*'],
+    c=>c.routing.balancers=[],
+    c=>c.reverse={},
+    c=>c.dns.servers=[],
+  ]) {
+    const x=structuredClone(multiRequest);
+    edit(x.xrayConfig);
+    assert.equal(multi.unchanged(start,x),false,String(edit));
+  }
+});
+
+test('ignore changes limited to foreign routes, keeping untracked users in the digest', () => {
+  const x=structuredClone(multiRequest);
+  x.xrayConfig.routing.rules.shift();
+  x.xrayConfig.outbounds.splice(2,1);
+  x.xrayConfig.inbounds[1].settings.clients.push({id:'updated'});
+  const before=structuredClone(x);
+  assert.equal(multi.unchanged(start,x),true);
+  assert.deepEqual(x,before);
+  x.internals.hashes.inbounds.pop();
+  assert.equal(multi.unchanged(start,x),false);
+  x.internals.hashes.inbounds.push({tag:'other',hash:'unknown'});
+  assert.equal(multi.capture(x),null);
+});
+
+test('ambiguous accounts, missing exits and duplicate tags fall back to native logic', () => {
+  for (const edit of [
+    ({internals:m}) => m.hashes.inbounds.push(m.hashes.inbounds[0]),
+    ({internals:m}) => delete m.hashes.inbounds[0].hash,
+    ({xrayConfig:c}) => c.outbounds.pop(),
+    ({xrayConfig:c}) => c.outbounds.push(c.outbounds[0]),
+    ({xrayConfig:c}) => c.routing.rules.push({inboundTag:'local', outboundTag:'exit'}),
+    ({xrayConfig:c}) => c.routing.rules.push({inboundTag:['local'], balancerTag:'pool'}),
+  ]) {
+    const request = structuredClone(multiRequest);
+    edit(request);
+    assert.equal(multi.capture(request), null, String(edit));
+    assert.equal(multi.unchanged(start, request), false, String(edit));
+  }
+});

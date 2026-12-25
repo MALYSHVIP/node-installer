@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.20"
+INSTALLER_VERSION="4.1.21"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -6562,8 +6562,38 @@ PROFILE_SCOPE_MODULE_SHA256="c47f93bc35244f9e9ed103f73b7defa64a4dcef25c9c0c58377
 PROFILE_SCOPE_BASE_SHA256="872939c73c2d09540e795bb320c18d1b30d7bf808da6262beaa6065cc714cee8"
 PROFILE_SCOPE_PATCHED_SHA256="7d401ce033c72c7aef0e8acda7aab1b9154b815160c4829ea8fb2626dea98642"
 
+PROFILE_SCOPE_MULTI_SHA256="10452b730a54830d63804897c5baaced1f4bfd3b9fd9e28eb8f587267072c9c2"
+PROFILE_SCOPE_PIN=""
+PROFILE_SCOPE_EXPECTED=""
+
+# Each approved installation has independent pins for the local address,
+# panel UUID + sorted listener tags and final module bytes. No wildcard.
+profile_scope_bindings() {
+  cat <<'BINDINGS'
+028c52a0d0c58cf372173579367f1e45701cab4857f712dba453c78bd2596438 eef37ecf4e04dd98db32a66cd22cba2245ea6823990d2d235fc85bc64381fda3 872e8d82bf6bb2c35ad715869539182db1de4b24d02b0f7d2158b5c57aa576d7
+3159bb29f00c19f375173fa353ad99e97496a2b3b71075fc14b0a1673f077cb4 38d47ff83c3a1c2e1354384cc3596992dae4d51f38478cee0ea84990d7638db3 2c85756291965594082efdc74dd8962014d86a7bea8733d832f972374e6d48ec
+334accfb51506d46407ca7534c1a9c0f04d0053a8327bac1d2b71c6b0c6c66ea fc8080cc1eefd64534a0444e27bc15fc8f5c506c9341c95986b844c799ef0b7e 93f6880af74cec126c5ff76aed138561946bc3df52b04f098181490d9239831b
+3a3f1ce18533a98cd3e17f21ecfc6d8e727dd1c20fead908b74905b529649361 22609e7595bfc927a770efe7aea4ff34fadf47fbb1bb4d63723c5b9dbd690984 7bdab81db883f23e11206471b6fdf48bc4060b3d12b62f1911bf07570cd29ab7
+3b47d263352ee5504e1e6fd46308acc893bb4aacdde67df1ff3f60948a584135 e71f3ddc1e7fcd8c81b73a1e970cadc1d2ad33a03e87eb2077ffaba67e34a58e 03068c9a96dac1ad5669661f6ca78ba387526d38052f7290685ec3df66996f6e
+3d45d27f806948e9688d4c027ee0403afd15cb964fb35a2c1f11954c9a1b7ec9 982efc0000cdb56c1f1c5c3f3d3682decb654a0f964f8b51159c399731c73d06 7c06d4c07e284bfbd57d69e3cec270ea0acd405333d112c5987e3284d8bd577b
+4f18435c06e49279d9152d54ca4f40e0f724abc81a7a635fb61957e397d914f4 edd5d4402bf63884bfc4b2ae6b402ef70f5dff8b372ce906b94a19f14d2c64b4 21464ca0ccea5c8837ee5eec53f7d2bd7f69ccee126e6f69d69f666a59d283a4
+5d5aac1658513ecff2322af16e6186007038d4ed2392434c1b78266eafe73900 ba8264bcdef68fc3c3c62d7379da3f370bb381fba335cc868c7009a1a0ad78f7 d4266abe5b5820652f9b6f1e31f784737bc0d77f7e537cf8af46f55e0d6eae3c
+5e410e8de4299c37f5039bbfb9cdc0aa0f68c4ce6da3b7c998431c759a798965 14a6a1ac15cc0a026f78fd310155f8892e1bfaa04da5e9f57215611bf6a512cb afd3cea7ee8d56a46a0bbc316a4d01958f03ee45add88df2934524354356f9e2
+759f670b6a7c62945c1c97a7856fdf3d025a5f7d37f35a2dc7d6fd7b07d33403 045b099a117db53a12da6636b3f1db54903fb060ac9759e78d402cb8a9604217 8547f899b377d4e06dd766eddc6c6cb2eadbf63ee7112c41e732efcc83b10d06
+7837cbc6724cb69c96a858518757f37b7ed24c3e35f729568129c1f16146c807 ed73a6b5a3505f09b80c7d3960fcda7ca0afc8772df7b1777d76674df43ee467 6a8c846d2c70b73475ddb36b091f584f7aad78e2d62379d4da1ea3d5a6389796
+88aab5e8900ac55aba34f85c4b1d03133cb57f19307404b2b6011f6ab8688ffe 83c8447ad899a6f329944e1a88a529ed28ccaadcb3823025390f9eb89d2b4468 18d754725d40a6931798e8580f94e3ce7de1318350d7b9a0179bc65abb087910
+b191feb72db008055d5975b21cbd19fb0448f1a8dde82c38ffd19d123806688f 666b9d77f21e9123a771ac8e5249eabd1c053320f437b3e76a5a45e2f73d8374 86df6e8a47de2f9145a87840fe5e04bbab51330e3561baa9d5db13c67a9a430d
+c5f4659d83b1b06cf7c1676125ca026e21a0d7f5a86cbb84979dab927034313f e4af28c0c5f594aadd55ee84da43995ca05bfa114dd03f93ae927f59bce4a11d dffa18f45a8af9e26f8a2c2b028be8a9756e22bb185f7bd32a6566ccbe162996
+e79ce42fc35d2bfee372b96c09375dbca48099fb6efc47e9bc72d905883794bc d7f7d016a38dea50c2143498d5658bf954a052bf4731dd1f87ee28c5558b33ed 88acbb939c2e6db4ceec0de4ae530bfe6653ccc6a80b700ee60d26ff2d7e97da
+f93282b2438ea530a91f04eb30ca1273b8ffcfe8b689922e7b2bb9433f49a385 4aafd3082c42719d112180d4b7b9879980dd601a9ac6e8a7a29bb89677756843 1e86b97b8ba7210e2e3a761a8d4397a7426dbfac259a9a4a730b2a3828938b4d
+fc23e79882f601ac52f3a28afbbbc8c9b301b0b38287cb613e2fc6bf2b6b1d8b 16e6c71c5931f13da1f22ec08bb8989aa718872369e9aaa40617092c5d38d4ae fd254b9d2157c87e076c6f4853fba1c319e9e5ebe034ad2768745c7aba54ddd2
+BINDINGS
+}
+
 profile_scope_target() {
-  local addresses="" family="" address="" digest=""
+  local addresses="" family="" address="" digest="" host="" pin="" expected=""
+  PROFILE_SCOPE_PIN=""
+  PROFILE_SCOPE_EXPECTED=""
   addresses="$(ip -o -4 addr show scope global)" || {
     warn "Не удалось определить локальные IPv4. Сохраняю штатное сравнение профиля."
     return 1
@@ -6571,9 +6601,32 @@ profile_scope_target() {
   while read -r _ _ family address _; do
     [[ "$family" == inet && -n "$address" ]] || continue
     digest="$(printf '%s' "${address%/*}" | sha256sum | awk '{print $1}')"
-    [[ "$digest" != "$PROFILE_SCOPE_ADDRESS_SHA256" ]] || return 0
+    if [[ "$digest" == "$PROFILE_SCOPE_ADDRESS_SHA256" ]]; then
+      PROFILE_SCOPE_EXPECTED="$PROFILE_SCOPE_MODULE_SHA256"
+      return 0
+    fi
+    while read -r host pin expected; do
+      [[ "$digest" == "$host" ]] || continue
+      [[ "$pin" =~ ^[0-9a-f]{64}$ && "$expected" =~ ^[0-9a-f]{64}$ ]] ||
+        die "Ошибка привязки локального профиля."
+      PROFILE_SCOPE_PIN="$pin"
+      PROFILE_SCOPE_EXPECTED="$expected"
+      return 0
+    done < <(profile_scope_bindings)
   done <<<"$addresses"
   return 1
+}
+
+write_profile_scope_module() {
+  local dest="$1" template="$STAGE_DIR/profile-template.cjs"
+  if [[ -z "$PROFILE_SCOPE_PIN" ]]; then
+    fetch_verified_module tokervpn-profile-scope.cjs "$dest" "$PROFILE_SCOPE_MODULE_SHA256"
+  else
+    fetch_verified_module tokervpn-profile-multi.cjs "$template" "$PROFILE_SCOPE_MULTI_SHA256"
+    sed "s/__NODE_PIN__/$PROFILE_SCOPE_PIN/" "$template" >"$dest"
+  fi
+  [[ "$(sha256sum "$dest" | awk '{print $1}')" == "$PROFILE_SCOPE_EXPECTED" ]] ||
+    die "Модуль сравнения профиля не совпадает с проверенной версией."
 }
 
 patch_profile_scope() {
@@ -6621,7 +6674,7 @@ prepare_profile_scope_image() {
   local -a isolated=(run --rm --network none --read-only --cap-drop ALL --security-opt=no-new-privileges)
   [[ "$base_id" =~ ^sha256:[a-f0-9]{64}$ && "$CORE_REVOCATION_SHA256" =~ ^[a-f0-9]{64}$ ]] ||
     die "Для сравнения профиля требуется проверенный базовый образ."
-  key="$(printf '%s\n' "$base_id" "$PROFILE_SCOPE_PATCHED_SHA256" "$PROFILE_SCOPE_MODULE_SHA256" | sha256sum | awk '{print $1}')"
+  key="$(printf '%s\n' "$base_id" "$PROFILE_SCOPE_PATCHED_SHA256" "$PROFILE_SCOPE_EXPECTED" | sha256sum | awk '{print $1}')"
   image="remnanode-profile-scope:$key"
   if ! docker image inspect "$image" >/dev/null 2>&1; then
     (( RESUME_TLS == 0 )) || die "Нет локального образа сравнения профиля. Запустите обычную установку."
@@ -6629,7 +6682,7 @@ prepare_profile_scope_image() {
     mkdir -m 0700 "$context"
     timeout 30 docker "${isolated[@]}" --entrypoint cat "$base_id" /opt/app/dist/main.js >"$context/main.js"
     patch_profile_scope "$context/main.js"
-    fetch_verified_module "$module" "$context/$module" "$PROFILE_SCOPE_MODULE_SHA256"
+    write_profile_scope_module "$context/$module"
     chmod 0755 "$context/main.js"
     chmod 0644 "$context/$module"
     [[ "$(docker image inspect --format '{{.Id}}' "$base")" == "$base_id" ]] ||
@@ -6649,7 +6702,7 @@ if scoped['RootFS']['Layers'][:-1] != base['RootFS']['Layers'] or scoped['Config
 PY
   # Verify the exact same artifacts on a cold install and a cache hit.
   printf '%s  %s\n' "$PROFILE_SCOPE_PATCHED_SHA256" /opt/app/dist/main.js \
-    "$PROFILE_SCOPE_MODULE_SHA256" "/opt/app/dist/$module" "$CORE_REVOCATION_SHA256" /usr/local/bin/xray |
+    "$PROFILE_SCOPE_EXPECTED" "/opt/app/dist/$module" "$CORE_REVOCATION_SHA256" /usr/local/bin/xray |
     timeout 30 docker "${isolated[@]}" -i --entrypoint sha256sum "$id" -c -
   timeout 30 docker "${isolated[@]}" --entrypoint node "$id" --check /opt/app/dist/main.js
   timeout 30 docker "${isolated[@]}" --entrypoint node "$id" -e \
