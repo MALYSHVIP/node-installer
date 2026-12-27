@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.25"
+INSTALLER_VERSION="4.1.26"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -982,20 +982,48 @@ version_ge() {
   [[ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | first_line)" == "$need" ]]
 }
 
-free_mb_for_path() {
-  local path="$1"
+# Measure the filesystem containing an existing directory or the nearest
+# parent of a future one. Output variable names are internal constants.
+measure_filesystem() {
+  local path="$1" result="" blocks="" unit="" device="" mib=""
+  [[ "$path" == /* ]] || die "Ожидался абсолютный путь для проверки диска: $path"
   while [[ ! -e "$path" && "$path" != "/" ]]; do
-    path="$(dirname "$path")"
+    path="$(dirname -- "$path")" || die "Не удалось определить родительский каталог для $1."
   done
-  df -Pm -- "$path" 2>/dev/null | awk 'NR == 2 {print $4}'
-}
 
-filesystem_device_for_path() {
-  local path="$1"
-  while [[ ! -e "$path" && "$path" != "/" ]]; do
-    path="$(dirname "$path")"
-  done
-  df -P -- "$path" 2>/dev/null | awk 'NR == 2 {print $1}'
+  # df may fail while processing the mount table. Query only this path.
+  # Use the same device ID for bind mounts and aliases of one filesystem.
+  if result="$(python3 -I -c '
+import os, sys
+path = sys.argv[1]
+fs = os.statvfs(path)
+unit = fs.f_frsize or fs.f_bsize
+if unit <= 0 or fs.f_bavail > fs.f_blocks:
+    sys.exit(1)
+print(max(0, fs.f_bavail) * unit // 1048576, os.stat(path).st_dev)
+' "$path" 2>/dev/null)" && [[ "$result" =~ ^([0-9]{1,18})[[:blank:]]([0-9]+)$ ]]; then
+    mib="${BASH_REMATCH[1]}"
+    device="${BASH_REMATCH[2]}"
+  else
+    # Minimal images need the check before Python is installed.
+    if result="$(LC_ALL=C stat -f -c '%a %S' -- "$path" 2>/dev/null)" &&
+       [[ "$result" =~ ^([0-9]{1,18})[[:blank:]]([1-9][0-9]{0,9})$ ]]; then
+      blocks="${BASH_REMATCH[1]}"
+      unit="${BASH_REMATCH[2]}"
+      if (( 10#$blocks <= 9223372036854775807 / unit )); then
+        mib=$((10#$blocks * unit / 1048576))
+      fi
+    fi
+    if [[ -n "${3:-}" ]]; then
+      device="$(LC_ALL=C stat -L -c '%d' -- "$path" 2>/dev/null)" || device=""
+    fi
+  fi
+  [[ -n "$mib" ]] || die "Не удалось измерить свободное место для $1. Проверьте файловую систему и команду stat -f для $path."
+  printf -v "$2" '%s' "$mib"
+  if [[ -n "${3:-}" ]]; then
+    [[ "$device" =~ ^[0-9]+$ ]] || die "Не удалось определить устройство файловой системы для $1."
+    printf -v "$3" '%s' "$device"
+  fi
 }
 
 normalize_panel_ips() {
@@ -1708,7 +1736,7 @@ preflight_host() {
 
   mem_mb="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)"
   cpu_count="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc)"
-  free_mb="$(df -Pm / | awk 'NR==2 {print $4}')"
+  measure_filesystem / free_mb
   current_swap_mb="$(awk '/SwapTotal/ {print int($2/1024)}' /proc/meminfo)"
   if bool_true "$AUTO_SWAP"; then
     if (( mem_mb < 1536 && current_swap_mb < 512 )); then
@@ -1735,20 +1763,15 @@ preflight_host() {
   (( free_mb >= required_free_mb )) || \
     die "Недостаточно места: свободно ${free_mb} MiB, безопасный минимум сейчас ${required_free_mb} MiB (image/packages/backup/swap)."
 
-  backup_free_mb="$(free_mb_for_path "$BACKUP_ROOT" || printf '0')"
-  opt_free_mb="$(free_mb_for_path "$NODE_ROOT" || printf '0')"
+  measure_filesystem "$BACKUP_ROOT" backup_free_mb backup_device
+  measure_filesystem "$NODE_ROOT" opt_free_mb
   if (( ! DEFER_DOCKER_START )) && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     docker_root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || printf '/var/lib/docker')"
   fi
-  docker_free_mb="$(free_mb_for_path "$docker_root" || printf '0')"
-  backup_device="$(filesystem_device_for_path "$BACKUP_ROOT" || true)"
-  docker_device="$(filesystem_device_for_path "$docker_root" || true)"
-  if [[ -n "$backup_device" && "$backup_device" == "$docker_device" ]]; then
+  measure_filesystem "$docker_root" docker_free_mb docker_device
+  if [[ "$backup_device" == "$docker_device" ]]; then
     backup_need_mb=$((backup_need_mb + 1024))
   fi
-  [[ "$backup_free_mb" =~ ^[0-9]+$ ]] || backup_free_mb=0
-  [[ "$opt_free_mb" =~ ^[0-9]+$ ]] || opt_free_mb=0
-  [[ "$docker_free_mb" =~ ^[0-9]+$ ]] || docker_free_mb=0
   (( backup_free_mb >= backup_need_mb )) || \
     die "Недостаточно места на filesystem backup: ${backup_free_mb} MiB, требуется около ${backup_need_mb} MiB ($BACKUP_ROOT)."
   (( opt_free_mb >= 256 )) || die "На filesystem $NODE_ROOT осталось меньше 256 MiB."
@@ -3416,8 +3439,17 @@ if (( \${#backups[@]} > BACKUP_RETENTION )); then
   done
 fi
 
-disk_used="\$(df -P / | awk 'NR == 2 {gsub(/%/, "", \$5); print \$5}')"
-if [[ "\$disk_used" =~ ^[0-9]+\$ ]] && (( disk_used >= 90 )); then
+if ! disk_used="\$(python3 -I -c '
+import os
+fs = os.statvfs("/")
+used = fs.f_blocks - fs.f_bfree
+total = used + fs.f_bavail
+if total <= 0:
+    raise SystemExit(1)
+print((100 * used + total - 1) // total)
+')"; then
+  logger -p daemon.warning -t remnanode-maintenance -- "could not measure root filesystem usage"
+elif (( disk_used >= 90 )); then
   logger -p daemon.warning -t remnanode-maintenance -- "root filesystem usage is \${disk_used}%"
 fi
 if ! docker inspect -f '{{.State.Running}}' remnanode 2>/dev/null | grep -x true >/dev/null; then
@@ -6734,7 +6766,7 @@ prepare_hysteria_revocation_guard() {
       (( build_memory_swap <= 1536 )) || build_memory_swap=1536
     fi
     build_cpu="$(nproc)";(( build_cpu <= 2 )) || build_cpu=2
-    free_mb="$(df -Pm "$CORE_FIX_BUILD_DIR" | awk 'NR==2 {print $4}')"
+    measure_filesystem "$CORE_FIX_BUILD_DIR" free_mb
     [[ "$free_mb" =~ ^[0-9]+$ ]] && (( free_mb >= 3500 )) || die "Для первой сборки нужны 3.5 GiB свободного места."
     log "Собираю исправленное ядро для $arch: до $build_cpu CPU, ${build_memory}MiB RAM, лимит RAM+swap ${build_memory_swap}MiB."
     curl --proto '=https' --tlsv1.2 -fL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 180 \
