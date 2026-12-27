@@ -647,23 +647,35 @@ systemctl() { :; }
 ss() { echo listener; }
 nginx() { :; }
 verify_local_tls_h2_alpn() { :; }
-read_live_profile_for_cover_check() { echo "$kind"; }
+profile_contract() { echo "$payload"; }
 verify_local_xhttp_h2_edge() { echo edge >>"$T/probes"; }
-xhttp_upstream_ready() { [[ "$kind" != hysteria-only ]]; }
-udp_port_listening() { [[ "$kind" != xhttp-only ]]; }
-hysteria_listener_line() { echo udp >>"$T/probes"; }
+xhttp_upstream_ready() { [[ "$payload" == *17444 ]]; }
+write_firewall() { exit 81; }
 for kind in xhttp-only hysteria-only mixed; do
   : >"$T/probes"
+  case "$kind" in
+    xhttp-only) payload="ready 1 1 - - 0 0 0 0 17444" ;;
+    hysteria-only) payload="ready 1 0 5451 5451 0 1 0 0 -" ;;
+    mixed) payload="ready 3 1 443,5443 443,5443 0 2 0 0 17444" ;;
+  esac
   verify_profile_transports
   [[ "$PROFILE_VERIFIED" == 1 ]]
   case "$kind" in
-    xhttp-only) [[ "$(cat "$T/probes")" == edge ]] ;;
-    hysteria-only) [[ "$(cat "$T/probes")" == udp ]] ;;
-    mixed) [[ "$(cat "$T/probes")" == $'edge\\nudp' ]] ;;
+    xhttp-only|mixed) [[ "$(cat "$T/probes")" == edge ]] ;;
+    hysteria-only) [[ ! -s "$T/probes" ]] ;;
   esac
 done
+payload="degraded 2 0 5451 5451 0 3 1 0 -"
+verify_profile_transports
+[[ "$PROFILE_VERIFIED" == 0 ]]
 REQUIRE_PROFILE_READY=0
-kind=pending
+for payload in "pending 0 0 - - 0 0 0 0 -" "degraded 1 0 - - 1 0 0 0 -" "malformed"; do
+  verify_profile_transports
+  [[ "$PROFILE_VERIFIED" == 0 ]]
+done
+HYSTERIA_PORT_EXPLICIT=x
+HYSTERIA_PORT=443
+payload="ready 1 0 5451 5451 0 1 0 0 -"
 verify_profile_transports
 [[ "$PROFILE_VERIFIED" == 0 ]]
 """)

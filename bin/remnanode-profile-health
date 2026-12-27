@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""Read the current RemnaNode profile in memory. Report only local evidence."""
+import argparse
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import subprocess
+import tempfile
+import time
+
+STATE = Path('/var/lib/remnanode-profile-health')
+API = 'REMNAWAVE_API_INBOUND'
+LIMIT = 16 * 1024 * 1024
+HY = ('hysteria', 'hysteria2')
+XHTTP = ('xhttp', 'splithttp')
+PROXIES = ('shadowsocks', 'vmess', 'vless', 'trojan', 'socks', 'http', *HY)
+
+
+def run(*args):
+    return subprocess.check_output(args, timeout=5, text=True, stderr=subprocess.DEVNULL)
+
+
+def read_profile():
+    candidates = []
+    for line in run('docker', 'top', 'remnanode', '-eo', 'pid,comm').splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0].isdigit() and fields[1] in ('rw-core', 'xray'):
+            candidates.append(fields[0])
+    pid, = candidates
+    args = Path('/proc', pid, 'cmdline').read_bytes().split(b'\0')
+    endpoint = args[args.index(b'-config') + 1]
+    if not re.fullmatch(rb'@rwint-[\w.-]+:/internal/get-config\?token=[a-zA-Z0-9]+', endpoint):
+        raise ValueError('unsupported local endpoint')
+    name, path = endpoint.split(b':', 1)
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(5)
+        conn.connect(b'\0' + name[1:])
+        conn.sendall(b'GET ' + path + b' HTTP/1.0\r\nHost: localhost\r\n\r\n')
+        with http.client.HTTPResponse(conn) as res:
+            res.begin()
+            if res.status != 200:
+                raise ValueError('profile unavailable')
+            data = res.read(LIMIT + 1)
+            if len(data) > LIMIT:
+                raise ValueError('profile too large')
+    cfg = json.loads(data)
+    return pid, cfg.get('response', cfg)
+
+
+def owned(pid, inet, unix):
+    result, other = set(), set()
+    for line in (inet + '\n' + unix).splitlines():
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        target = result if set(re.findall(r'\bpid=(\d+),', line)) == {str(pid)} else other
+        if fields[0] == 'u_str':
+            target.add(('unix', fields[4], 0))
+        elif fields[0] in ('tcp', 'udp'):
+            address, _, port = fields[4].rpartition(':')
+            if port.isdecimal():
+                target.add((fields[0], address.strip('[]'), int(port)))
+    return result - other
+
+
+def bindings(inbound):
+    proto = inbound.get('protocol')
+    stream = inbound.get('streamSettings') or {}
+    network = stream.get('network', 'tcp')
+    listen = inbound.get('listen') or '0.0.0.0'
+    if proto in HY:
+        kinds = {'udp'}
+    elif proto == 'shadowsocks':
+        kinds = set((inbound.get('settings') or {}).get('network', 'tcp').split(','))
+        if not kinds <= {'tcp', 'udp'}:
+            return []
+    elif proto in ('vless', 'vmess', 'trojan', 'http'):
+        if network in ('tcp', 'raw', 'ws', 'grpc', 'httpupgrade', 'h2', *XHTTP):
+            kinds = {'tcp'}
+        elif network in ('kcp', 'mkcp', 'quic', 'hysteria'):
+            kinds = {'udp'}
+        else:
+            return []
+    else:
+        return []
+    if listen.startswith(('/', '@')) and kinds == {'tcp'}:
+        return [('unix', listen.split(',')[0], 0)]
+    port = str(inbound.get('port'))
+    if not (port.isdecimal() and 0 < int(port) <= 65535):
+        return []
+    return [(kind, listen, int(port)) for kind in sorted(kinds)]
+
+
+def matches(binding, sockets):
+    kind, addr, port = binding
+    if binding in sockets:
+        return True
+    return addr in ('0.0.0.0', '::') and (kind, '*', port) in sockets
+
+
+def selected(cfg, tags):
+    """Use only routes that can apply to a local inbound. Stop at a catch-all."""
+    outputs = cfg.get('outbounds') or []
+    index = {o['tag']: o for o in outputs if o.get('tag')}
+    found = {}
+    unknown = not outputs or len(index) != len([o for o in outputs if o.get('tag')])
+    for tag in tags:
+        for rule in (cfg.get('routing') or {}).get('rules', []):
+            sources = rule.get('inboundTag')
+            if sources and (not isinstance(sources, list) or tag not in sources):
+                continue
+            dst = rule.get('outboundTag')
+            if dst in index:
+                found[dst] = index[dst]
+            else:
+                unknown = True
+            if set(rule) <= {'type', 'inboundTag', 'ruleTag', 'outboundTag'} and dst:
+                break
+        else:
+            if outputs:
+                found[outputs[0].get('tag')] = outputs[0]
+    return list(found.values()), unknown
+
+
+def route_specs(outbound):
+    opts = ((outbound.get('streamSettings') or {}).get('sockopt') or {})
+    iface = opts.get('interface', '')
+    mark = opts.get('mark', 0)
+    if (outbound.get('proxySettings') or opts.get('dialerProxy') or
+            not re.fullmatch(r'[\w.-]{0,15}', iface) or
+            not isinstance(mark, int) or not 0 <= mark <= 0xffffffff):
+        raise ValueError('indirect route')
+    source = outbound.get('sendThrough')
+    settings = outbound.get('settings') or {}
+    servers = settings.get('servers') or settings.get('vnext') or [settings]
+    for peer in servers:
+        addr = ipaddress.ip_address(peer['address'])
+        args = ['ip', '-j', '-' + str(addr.version), 'route', 'get', str(addr)]
+        if source and source not in ('::', '0.0.0.0'):
+            args.extend(['from', str(ipaddress.ip_address(source))])
+        if iface:
+            args.extend(['oif', iface])
+        if mark:
+            args.extend(['mark', str(mark)])
+        yield tuple(args)
+
+
+def route_ready(args):
+    try:
+        routes = json.loads(run(*args))
+        return any(r.get('dev') and r.get('type', 'unicast') in ('unicast', 'local')
+                   and not {'linkdown', 'dead'}.intersection(r.get('flags', [])) for r in routes)
+    except subprocess.CalledProcessError:
+        return False
+
+
+def inspect(cfg, sockets, probe=route_ready):
+    ins = [i for i in cfg.get('inbounds', []) if i.get('tag') != API]
+    result = dict(state='pending', inbounds=len(ins), tcp=0, udp=0, unix=0,
+                  missing=[], unknown=0, xhttp=0, xhttp_unix=0, hysteria=[], public_udp=[],
+                  routes=0, failed_routes=0, routing='unknown', paths=[])
+    if not ins:
+        return result
+    checked = {}
+    overall = set()
+    for inbound in ins:
+        expected = bindings(inbound)
+        path = dict(index=len(result['paths']), listeners=[k+str(p or '') for k, _, p in expected],
+                    bound=bool(expected), routing='unknown', routes='unknown')
+        result['paths'].append(path)
+        if not expected:
+            result['unknown'] += 1
+        if (inbound.get('streamSettings') or {}).get('network') in XHTTP:
+            result['xhttp'] += 1
+            if any(k == 'unix' for k, _, _ in expected):
+                result['xhttp_unix'] += 1
+        for binding in expected:
+            kind, addr, port = binding
+            result[kind] += 1
+            if not matches(binding, sockets):
+                path['bound'] = False
+                result['missing'].append(kind + (str(port) if port else ''))
+            elif inbound.get('protocol') in HY:
+                result['hysteria'].append(port)
+                if addr in ('::', '0.0.0.0'):
+                    result['public_udp'].append(port)
+        outputs, uncertain = selected(cfg, [inbound.get('tag')])
+        modes, specs = set(), set()
+        for out in outputs:
+            proto = out.get('protocol')
+            if proto in ('freedom', 'direct'):
+                modes.add('direct')
+            elif proto in PROXIES:
+                modes.add('proxy')
+                try:
+                    specs.update(route_specs(out))
+                except (TypeError, KeyError, ValueError):
+                    uncertain = True
+            elif proto not in ('blackhole', 'block', 'dns'):
+                uncertain = True
+        if modes:
+            path['routing'] = 'mixed' if len(modes) > 1 else next(iter(modes))
+            overall.update(modes)
+        else:
+            uncertain = True
+        for spec in sorted(specs):
+            if spec not in checked and len(checked) < 32:
+                checked[spec] = probe(spec)
+        if uncertain or not specs.issubset(checked):
+            result['unknown'] += 1
+        elif specs:
+            path['routes'] = 'available'
+        else:
+            path['routes'] = 'direct'
+        if any(checked.get(spec) is False for spec in specs):
+            path['routes'] = 'missing'
+    result['routes'] = len(checked)
+    result['failed_routes'] = sum(not ok for ok in checked.values())
+    if overall:
+        result['routing'] = 'mixed' if len(overall) > 1 else next(iter(overall))
+    if result['missing'] or result['failed_routes']:
+        result['state'] = 'degraded'
+    elif result['unknown']:
+        result['state'] = 'partial'
+    else:
+        result['state'] = 'ready'
+    return result
+
+
+def edge_target(cfg, sockets, expected_path, expected_socket):
+    # Only an unambiguous local VLESS handler for the installer's own URL.
+    targets = []
+    for inbound in cfg.get('inbounds', []):
+        stream = inbound.get('streamSettings') or {}
+        if stream.get('network') not in XHTTP or inbound.get('tag') == API:
+            continue
+        params = stream.get('xhttpSettings') or stream.get('splithttpSettings') or {}
+        if not expected_path or params.get('path', '').rstrip('/') != expected_path.rstrip('/'):
+            continue
+        if inbound.get('protocol') != 'vless' or stream.get('security', 'none') != 'none':
+            return '-'
+        expected = bindings(inbound)
+        if len(expected) != 1 or expected[0] not in sockets:
+            return '-'
+        kind, addr, port = expected[0]
+        if kind == 'unix' and addr == expected_socket:
+            targets.append('socket')
+        elif kind == 'tcp' and addr == '127.0.0.1' and 1024 <= port <= 65535:
+            targets.append(str(port))
+        else:
+            return '-'
+    return targets[0] if len(targets) == 1 else '-'
+
+
+def sample():
+    try:
+        pid, cfg = read_profile()
+        sockets = owned(pid, run('ss', '-Hlnutp'), run('ss', '-Hlxnp'))
+        report = inspect(cfg, sockets)
+        report['edge'] = edge_target(cfg, sockets, os.getenv('EXPECTED_PATH'), os.getenv('EXPECTED_SOCKET'))
+        return report
+    except Exception:
+        # Never log config bytes, tokens, user names, addresses or command errors.
+        return inspect({}, set())
+
+
+# Restore only a directly attached, private point-to-point peer. Xray chooses
+# the application outbound. Linux owns the path from this machine to its peer.
+UNITS = Path('/etc/systemd/system')
+PAIR_NETS = tuple(map(ipaddress.ip_network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7')))
+
+
+def safe_path(path, directory=False, private=False):
+    st = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    if not kind(st.st_mode) or st.st_uid or st.st_mode & (0o077 if private else 0o022):
+        raise ValueError('untrusted path')
+    if not directory and st.st_size > 65536:
+        raise ValueError('oversized settings')
+
+
+def pair_spec(unit_text, read_private):
+    start, = re.findall(r'^ExecStart=(.+)$', unit_text, re.M)
+    post, = re.findall(r'^ExecStartPost=(.+)$', unit_text, re.M)
+    found = re.fullmatch(r'(/opt/tokervpn/[\w-]+)/amneziawg-go -f (awg-[a-zA-Z0-9_-]{1,11})', start)
+    if not found:
+        raise ValueError('unknown service')
+    _, dev = found.groups()
+    argv = post.split()
+    if (len(argv) not in (4, 5) or argv[0] != '/usr/bin/python3' or
+            not re.fullmatch(r'/opt/tokervpn/[\w-]+/configure\.py', argv[1]) or argv[2] != dev):
+        raise ValueError('unrecognized address assignment')
+    root = str(Path(argv[1]).parent)
+    params = argv[4] if len(argv) == 5 else root + '/params'
+    if params not in [root + '/' + p for p in ('params', 'active-uapi', 'tunnel.uapi')]:
+        raise ValueError('unexpected parameter file')
+    source = ipaddress.ip_address(argv[3])
+    entries = [line.partition('=')[2].strip() for line in read_private(Path(params)).splitlines()
+               if line.strip().startswith('allowed_ip=')]
+    peer, = entries
+    dst = ipaddress.ip_network(peer)
+    block = ipaddress.ip_network((source, source.max_prefixlen - 2), strict=False)
+    if (dst.num_addresses != 1 or dst.network_address not in block or
+            {int(source) % 4, int(dst.network_address) % 4} != {1, 2} or
+            not any(source in net for net in PAIR_NETS)):
+        raise ValueError('not a private point-to-point link')
+    return dev, str(source), str(dst.network_address)
+
+
+def read_private(path):
+    for folder in (path.parent.parent, path.parent):
+        safe_path(folder, directory=True)
+    safe_path(path, private=True)
+    return path.read_text()
+
+
+def active_pair(file):
+    safe_path(file)
+    unit_text = file.read_text()
+    if '/configure.py ' not in unit_text:
+        return None
+    props = dict(line.split('=', 1) for line in run(
+        'systemctl', 'show', '-p', 'FragmentPath', '-p', 'UnitFileState', '-p', 'ActiveState',
+        '-p', 'DropInPaths', '-p', 'NeedDaemonReload', file.name).splitlines() if '=' in line)
+    if (props.get('ActiveState') != 'active' or props.get('UnitFileState') != 'enabled'):
+        return None
+    if (props.get('FragmentPath') != str(file) or
+            props.get('NeedDaemonReload') != 'no'):
+        raise ValueError('custom or stale service')
+    # Extra post-start tuning is permitted only if it cannot reset the peer setup.
+    for name in props.get('DropInPaths', '').split():
+        drop = Path(name)
+        if drop.parent != Path(str(file) + '.d'):
+            raise ValueError('unrecognized drop-in')
+        safe_path(drop.parent, directory=True)
+        safe_path(drop)
+        for line in drop.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith(('#', ';')) or line == '[Service]':
+                continue
+            if line.endswith('\\') or not re.fullmatch(r'ExecStartPost\s*=\s*-?/[\w./-]+(?:\s+.*)?', line):
+                raise ValueError('unknown post-start command')
+    return pair_spec(unit_text, read_private)
+
+
+def route_state(pair, links):
+    dev, src, peer = pair
+    addr = ipaddress.ip_address(peer)
+    link = links.get(dev, {})
+    if (link.get('linkinfo', {}).get('info_kind') != 'tun' or 'UP' not in link.get('flags', [])
+            or not any(a['local'] == src and a['prefixlen'] in ((30,) if addr.version == 4 else (64, 126))
+                       for a in link.get('addr_info', []))):
+        return 'unavailable'
+    if any(a.get('local') == peer for iface in links.values() for a in iface.get('addr_info', [])):
+        return 'conflict'
+    family = '-' + str(addr.version)
+    try:
+        route, = json.loads(run('ip', '-j', family, 'route', 'get', peer, 'from', src))
+    except subprocess.CalledProcessError:
+        route = {}
+    if (route.get('dev') == dev and not route.get('gateway') and
+            not {'linkdown', 'dead'}.intersection(route.get('flags', []))):
+        return 'ready'
+    # Never displace more specific routes, policy routing, or reject/blackhole entries.
+    matches = json.loads(run('ip', '-j', family, 'route', 'show', 'table', 'all',
+                             'match', peer + '/' + str(addr.max_prefixlen)))
+    if any(r.get('dst') not in ('default', '::/0', '0.0.0.0/0') or
+           r.get('type', 'unicast') != 'unicast' for r in matches):
+        return 'conflict'
+    if route.get('table', 'main') not in ('main', 254):
+        return 'conflict'
+    return 'missing'
+
+
+def change_route(action, pair):
+    dev, src, peer = pair
+    addr = ipaddress.ip_address(peer)
+    run('ip', '-' + str(addr.version), 'route', action,
+        peer + '/' + str(addr.max_prefixlen), 'dev', dev, 'src', src,
+        'table', 'main', 'proto', 'static', 'metric', '42761')
+
+
+def interfaces():
+    return {link['ifname']: link for link in json.loads(run('ip', '-j', '-d', 'addr', 'show'))}
+
+
+def reconcile_pairs(apply=False):
+    counts = dict(ready=0, missing=0, repaired=0, conflict=0, unavailable=0, skipped=0, errors=0)
+    pairs = {}
+    for file in sorted(UNITS.glob('tokervpn-*-awg31.service')):
+        if not re.fullmatch(r'tokervpn-[a-zA-Z0-9_-]+-awg31\.service', file.name):
+            continue
+        try:
+            pair = active_pair(file)
+            if pair:
+                pairs[file] = pair
+        except (ValueError, OSError, subprocess.SubprocessError):
+            counts['skipped'] += 1
+    if not pairs:
+        return counts
+    links = interfaces()
+    for file, pair in pairs.items():
+        try:
+            if any(other != file and (p[0] == pair[0] or p[2] == pair[2])
+                   for other, p in pairs.items()):
+                counts['conflict'] += 1
+                continue
+            status = route_state(pair, links)
+            if status == 'missing' and apply:
+                if active_pair(file) != pair or route_state(pair, interfaces()) != 'missing':
+                    counts['skipped'] += 1
+                    continue
+                change_route('add', pair)
+                try:
+                    if active_pair(file) != pair or route_state(pair, interfaces()) != 'ready':
+                        raise ValueError('route did not converge')
+                except Exception:
+                    change_route('del', pair)
+                    raise
+                status = 'repaired'
+            counts[status] += 1
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            counts['errors'] += 1
+    return counts
+
+
+
+def guard_units(report):
+    # Fixed local units only. No command, unit or filename comes from the panel.
+    if report['state'] == 'pending':
+        return []
+    units = ['remnanode-ssh-peers-pull.timer']
+    if report.get('xhttp_unix'):
+        units.append('remnanode-xhttp-socket-guard.timer')
+    if report['routing'] in ('mixed', 'proxy') and Path('/etc/remnanode/cascade-reconcile.json').is_file():
+        units.append('remnanode-cascade-reconcile.timer')
+    return units
+
+
+def stopped(unit):
+    props = dict(s.split('=', 1) for s in run('systemctl', 'show', '-p', 'LoadState', '-p', 'UnitFileState',
+                 '-p', 'ActiveState', unit).splitlines() if '=' in s)
+    return (props.get('LoadState') == 'loaded' and props.get('UnitFileState') == 'enabled'
+            and props.get('ActiveState') in ('inactive', 'failed'))
+
+
+def maintain(report, previous, now):
+    timers = {}
+    recent = 30 <= now - previous.get('time', 0) <= 300
+    for unit in guard_units(report):
+        prior = previous.get('timers', {}).get(unit, {})
+        info = timers[unit] = {'attempt': prior.get('attempt', 0)}
+        try:
+            info['stopped'] = stopped(unit)
+            if (info['stopped'] and recent and prior.get('stopped') and
+                    now - info['attempt'] >= 600 and stopped(unit)):
+                info['attempt'] = now
+                run('systemctl', 'start', unit)
+                info['stopped'] = stopped(unit)
+        except (OSError, subprocess.SubprocessError):
+            info['error'] = True
+    return dict(time=now, timers=timers, report=report)
+
+
+def record(report):
+    os.umask(0o077)
+    previous = {}
+    path = STATE / 'last.json'
+    if path.exists():
+        try:
+            previous = json.loads(path.read_bytes())
+        except ValueError:
+            pass
+    data = maintain(report, previous, int(time.time()))
+    with tempfile.NamedTemporaryFile('w', dir=STATE, delete=False) as tmp:
+        json.dump(data, tmp)
+    os.replace(tmp.name, path)
+
+
+def contract(report):
+    def ports(key):
+        return ','.join(map(str, sorted(set(report[key])))) or '-'
+    return ' '.join(map(str, [report['state'], report['inbounds'], report['xhttp'],
+                              ports('hysteria'), ports('public_udp'), len(report['missing']),
+                              report['routes'], report['failed_routes'], report['unknown'], report.get('edge', '-')]))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    option = parser.add_mutually_exclusive_group()
+    option.add_argument('--record', action='store_true')
+    option.add_argument('--contract', action='store_true')
+    option.add_argument('--ensure-routes', action='store_true')
+    args = parser.parse_args()
+    if args.ensure_routes:
+        print(json.dumps(reconcile_pairs(apply=True)))
+        return
+    pairs = None if args.contract else reconcile_pairs(apply=args.record)
+    report = sample()
+    if pairs is not None:
+        report['tunnels'] = pairs
+    if args.record:
+        record(report)
+    elif args.contract:
+        print(contract(report))
+    else:
+        print(json.dumps(report))
+
+
+if __name__ == '__main__':
+    main()

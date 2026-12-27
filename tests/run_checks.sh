@@ -15,3 +15,4 @@ bash tests/test_profile_scope.sh
 bash tests/test_installer_contract.sh
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 python3 tests/run_network_guards.py
+python3 tests/check_peer_routes.py

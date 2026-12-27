@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.24"
+INSTALLER_VERSION="4.1.25"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -59,6 +59,11 @@ XHTTP_GUARD_SCRIPT="/usr/local/sbin/remnanode-xhttp-socket-guard.sh"
 XHTTP_GUARD_SERVICE="/etc/systemd/system/remnanode-xhttp-socket-guard.service"
 XHTTP_GUARD_TIMER="/etc/systemd/system/remnanode-xhttp-socket-guard.timer"
 XHTTP_GUARD_MARKER="/run/remnanode-xhttp-guard.last-restart"
+PROFILE_HEALTH_SCRIPT="/usr/local/sbin/remnanode-profile-health"
+PROFILE_HEALTH_TIMER="/etc/systemd/system/remnanode-profile-health.timer"
+PROFILE_HEALTH_SERVICE="/etc/systemd/system/remnanode-profile-health.service"
+PROFILE_HEALTH_SHA256="80471585e5bf82fc73cd35642330b7867b97905c6c509b3c4f5487e9e6dccd16"
+AUTO_GO_LIMIT=""
 TRANSPORT_SCRIPT="/usr/local/sbin/toker-sweden-check"
 TRANSPORT_TIMER="/etc/systemd/system/toker-sweden-check.timer"
 TRANSPORT_SERVICE="/etc/systemd/system/toker-sweden-check.service"
@@ -1592,6 +1597,12 @@ collect_inputs() {
         validate_domain "$XHTTP_DOMAIN" || warn "Введите корректный домен и нажмите Enter один раз."
       done
     fi
+    if bool_true "$STANDARD_INSTALL" && [[ "$XHTTP_DOMAIN" == "${SAVED_XHTTP_DOMAIN:-}" ]] &&
+       bool_true "${SAVED_ENABLE_XHTTP:-0}"; then
+      XHTTP_PATH="${SAVED_XHTTP_PATH:-$DEFAULT_XHTTP_PATH}"
+      XHTTP_SOCKET="${SAVED_XHTTP_SOCKET:-$DEFAULT_XHTTP_SOCKET}"
+      XHTTP_TCP_PORT="${SAVED_XHTTP_TCP_PORT:-}"
+    fi
     validate_xhttp
     if bool_true "$ENABLE_MASKED_BBR" && [[ "$XHTTP_DOMAIN" != "$MASKED_BBR_DOMAIN" ]]; then
       die "Для совместного masked BBR + xHTTP укажите один и тот же домен."
@@ -1981,6 +1992,7 @@ EOF
 managed_units() {
   cat <<'EOF'
 remnanode-maintenance.timer
+remnanode-profile-health.timer
 remnanode-xhttp-socket-guard.timer
 remnanode-xhttp-socket-guard.service
 remnanode-cascade-reconcile.timer
@@ -2026,6 +2038,7 @@ backup_system_paths() {
     "$NGINX_CONF_D_BOOTSTRAP" \
     "$CERT_DEPLOY_HOOK" "$NGINX_CAPACITY_DROPIN" "$MAINTENANCE_SCRIPT" "$MAINTENANCE_SERVICE" \
     "$MAINTENANCE_TIMER" "$XHTTP_GUARD_SCRIPT" "$XHTTP_GUARD_SERVICE" "$XHTTP_GUARD_TIMER" \
+    "$PROFILE_HEALTH_SCRIPT" "$PROFILE_HEALTH_TIMER" "$PROFILE_HEALTH_SERVICE" \
     "$TRANSPORT_SCRIPT" "$TRANSPORT_TIMER" "$TRANSPORT_SERVICE" "$TRANSPORT_LIMIT" \
     "$CASCADE_SCRIPT" "$CASCADE_SERVICE" "$CASCADE_TIMER" \
     "$QUIC_RUNTIME_SCRIPT" "$QUIC_RUNTIME_SERVICE" \
@@ -2494,6 +2507,10 @@ rollback_from_backup() {
   systemctl disable --now remnanode-maintenance.timer >/dev/null 2>&1 || true
   systemctl disable --now remnanode-xhttp-socket-guard.timer >/dev/null 2>&1 || true
   systemctl stop remnanode-xhttp-socket-guard.service >/dev/null 2>&1 || true
+  if [[ -f "$backup/profile-health-backup" ]]; then
+    systemctl disable --now remnanode-profile-health.timer >/dev/null 2>&1 || true
+    systemctl stop remnanode-profile-health.service >/dev/null 2>&1 || true
+  fi
   if [[ -f "$backup/transport-backup" ]]; then systemctl disable --now toker-sweden-check.timer >/dev/null 2>&1 || true; fi
   systemctl disable --now remnanode-cascade-reconcile.timer >/dev/null 2>&1 || true
   systemctl stop remnanode-cascade-reconcile.service >/dev/null 2>&1 || true
@@ -2525,6 +2542,9 @@ rollback_from_backup() {
   systemctl stop remnanode-firewall.service >/dev/null 2>&1 || true
   cleanup_installer_ufw_rules || true
   cleanup_installer_iptables_runtime || true
+  if [[ -f "$backup/profile-health-backup" ]]; then
+    rm -f -- "$PROFILE_HEALTH_SCRIPT" "$PROFILE_HEALTH_TIMER" "$PROFILE_HEALTH_SERVICE"
+  fi
   if [[ -f "$backup/transport-backup" ]]; then
     rm -f -- "$TRANSPORT_SCRIPT" "$TRANSPORT_TIMER" "$TRANSPORT_SERVICE" "$TRANSPORT_LIMIT"
   fi
@@ -2635,6 +2655,7 @@ rollback_from_backup() {
     fi
   done
   while IFS= read -r unit; do
+    if [[ "$unit" == remnanode-profile-health.timer && ! -f "$backup/profile-health-backup" ]]; then continue; fi
     if ! unit_known_to_systemd "$unit"; then
       if [[ " $previous_managed_enabled_units " == *" $unit "* || \
             " $previous_managed_active_units " == *" $unit "* ]]; then
@@ -2663,6 +2684,7 @@ rollback_from_backup() {
     fi
   done < <(managed_units)
   while IFS= read -r unit; do
+    if [[ "$unit" == remnanode-profile-health.timer && ! -f "$backup/profile-health-backup" ]]; then continue; fi
     if ! unit_known_to_systemd "$unit"; then
       if [[ " $previous_managed_enabled_units " == *" $unit "* || \
             " $previous_managed_active_units " == *" $unit "* ]]; then
@@ -2968,6 +2990,37 @@ node_go_limit() {
   local mb="$1"
   [[ "$mb" =~ ^[0-9]+$ ]] && (( mb >= 768 )) || return 0
   printf '%sMiB' "$((mb * 60 / 100 / 64 * 64))"
+}
+
+# Reserve headroom inside the smallest known RAM boundary. Never count swap as RAM.
+effective_memory_mib() {
+  local mb="$1" cap="" limit=0
+  [[ "$mb" =~ ^[0-9]+$ ]] || return 1
+  shift
+  for cap in "$@"; do
+    [[ "$cap" =~ ^[1-9][0-9]{0,17}$ ]] || continue
+    limit=$((cap / 1048576))
+    if (( limit < mb )); then mb="$limit"; fi
+  done
+  printf '%s' "$mb"
+}
+
+node_memory_target() {
+  local cap="" mem="" current="" file=""
+  current="$(sed -n 's/^GOMEMLIMIT=//p' "$ENV_FILE" 2>/dev/null | tail -n1 || true)"
+  if [[ -n "$current" && "$current" != "${SAVED_AUTO_GO_LIMIT:-}" ]]; then
+    [[ "$current" =~ ^(off|[0-9]+(B|KiB|MiB|GiB|TiB)?)$ ]] || die "Проверьте значение GOMEMLIMIT в .env."
+    printf 'manual=%s' "$current"
+    return 0
+  fi
+  [[ -r /proc/meminfo ]] || return 0
+  mem="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)"
+  cap="$(docker inspect --format '{{.HostConfig.Memory}}' remnanode 2>/dev/null || true)"
+  mem="$(effective_memory_mib "$mem" "$cap")"
+  for file in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+    if [[ -r "$file" ]]; then mem="$(effective_memory_mib "$mem" "$(<"$file")")"; fi
+  done
+  node_go_limit "$mem"
 }
 
 configure_small_swap() {
@@ -6971,8 +7024,15 @@ render_node_files() {
     if tokervpn_ip_checks_enabled; then
       printf 'NODE_OPTIONS=--require=%s\n' "$IP_CHECKS_CONTAINER_FILE"
     fi
-    if [[ -n "$PROFILE_SCOPE_EXPECTED" && "$PROFILE_SCOPE_PIN" != "$COMPARISON_ONLY_PIN" ]]; then
-      go_limit="$(node_go_limit "$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)")"
+    if [[ "$PROFILE_SCOPE_PIN" != "$COMPARISON_ONLY_PIN" ]] &&
+       { bool_true "$STANDARD_INSTALL" || [[ -n "$PROFILE_SCOPE_EXPECTED" || -n "${SAVED_AUTO_GO_LIMIT:-}" ]] ||
+         grep -q '^GOMEMLIMIT=' "$ENV_FILE" 2>/dev/null; }; then
+      go_limit="$(node_memory_target)"
+      if [[ "$go_limit" == manual=* ]]; then
+        go_limit="${go_limit#manual=}"
+      else
+        AUTO_GO_LIMIT="$go_limit"
+      fi
       if [[ -n "$go_limit" ]]; then printf 'GOMEMLIMIT=%s\n' "$go_limit"; fi
     fi
     # Only documented Node 3.4.1 booleans may be carried forward. Never inherit
@@ -7196,93 +7256,140 @@ verify_additional_hysteria_listener() {
   fi
 }
 
-verify_profile_transports() {
-  local deadline=$((SECONDS + PROFILE_WAIT_SECONDS))
-  local xhttp_ready=1
-  local hysteria_ready=1
-  local listener_line=""
-  local core_ready=0
-  local check_xhttp="$ENABLE_XHTTP" check_hysteria="$EXPECT_HYSTERIA"
-  local transport_kind="" extra_hysteria="" summary=""
-  local first_probe=1
+configure_profile_health() {
+  local file=""
+  for file in "$PROFILE_HEALTH_SCRIPT" "$PROFILE_HEALTH_TIMER" "$PROFILE_HEALTH_SERVICE"; do
+    if [[ -e "$file" || -L "$file" ]]; then require_trusted_root_file "$file"; fi
+  done
+  install_verified_python_module remnanode-profile-health "$PROFILE_HEALTH_SCRIPT" "$PROFILE_HEALTH_SHA256"
+  cat >"$PROFILE_HEALTH_SERVICE" <<EOF
+[Unit]
+Description=RemnaNode local profile and route check
+After=docker.service
 
+[Service]
+Type=oneshot
+StateDirectory=remnanode-profile-health
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=45
+MemoryMax=256M
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+ExecStart=/usr/bin/flock -n -E 0 $LOCK_FILE /usr/bin/python3 -IB $PROFILE_HEALTH_SCRIPT --record
+EOF
+  cat >"$PROFILE_HEALTH_TIMER" <<EOF
+[Unit]
+Description=Check the active RemnaNode profile
+
+[Timer]
+OnActiveSec=45s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+RandomizedDelaySec=8s
+
+[Install]
+WantedBy=timers.target
+EOF
+  chmod 0644 "$PROFILE_HEALTH_TIMER" "$PROFILE_HEALTH_SERVICE"
+  systemctl daemon-reload
+  systemctl enable --now remnanode-profile-health.timer >/dev/null
+  systemctl is-active --quiet remnanode-profile-health.timer || die "Таймер проверки профиля не активен."
+}
+
+profile_contract() {
+  EXPECTED_PATH="$XHTTP_PATH" EXPECTED_SOCKET="$XHTTP_SOCKET" \
+    timeout 18 python3 -IB "$PROFILE_HEALTH_SCRIPT" --contract
+}
+
+align_local_xhttp() {
+  local target="$1"
+  # Preserve explicit and saved upstreams. Never pass a panel-supplied path to Nginx.
+  bool_true "$STANDARD_INSTALL" || return 0
+  [[ -z "$XHTTP_TCP_PORT_EXPLICIT$XHTTP_SOCKET_EXPLICIT${SAVED_XHTTP_TCP_PORT:-}" ]] || return 0
+  [[ "$target" =~ ^[1-9][0-9]{3,4}$ && "$target" != "$NODE_PORT" && "$target" != 47800 ]] || return 0
+  (( target >= 1024 && target <= 65535 )) || return 0
+  [[ -z "$XHTTP_TCP_PORT" ]] || return 0
+  ( XHTTP_TCP_PORT="$target"; xhttp_upstream_ready ) || return 0
+  XHTTP_TCP_PORT="$target"
+  validate_xhttp
+  acquire_nginx_lock
+  write_nginx_xhttp_site
+  verify_running_nginx
+  release_nginx_lock
+  log "Для заданного пути найден единственный локальный вход XHTTP на TCP/$target."
+}
+
+verify_profile_transports() {
+  local deadline=$((SECONDS + PROFILE_WAIT_SECONDS)) summary="" core_ready=0
+  local state="" total="" xhttp="" hy="" public="" missing="" routes="" failed="" unknown="" target=""
+  local required=0 port=""
+  local format='^(ready|partial|degraded|pending) [0-9]+ [0-9]+ (-|[0-9]+(,[0-9]+)*) (-|[0-9]+(,[0-9]+)*) [0-9]+ [0-9]+ [0-9]+ [0-9]+ (-|socket|[0-9]+)$'
   bool_true "$VERIFY_PROFILE_TRANSPORTS" || return 0
   PROFILE_VERIFIED=1
-  while (( first_probe == 1 || SECONDS <= deadline )); do
-    first_probe=0
+  if bool_true "$ENABLE_MASKED_BBR" || [[ -n "$HYSTERIA_PORT_EXPLICIT" ]] ||
+     { [[ -n "$EXPECT_HYSTERIA_EXPLICIT" ]] && bool_true "$EXPECT_HYSTERIA"; }; then
+    required=1
+  fi
+  while :; do
     core_ready=0
+    state=pending
     if [[ "$(docker exec remnanode /command/s6-svstat -o up /run/service/xray 2>/dev/null || true)" == true ]]; then
       core_ready=1
-    fi
-    # The API can become ready before the panel has delivered the first profile.
-    if (( core_ready == 1 )) && [[ -z "$transport_kind" || "$transport_kind" == pending ]] &&
-       summary="$(read_live_profile_for_cover_check transports 2>/dev/null)"; then
-      read -r transport_kind extra_hysteria <<<"$summary"
-      case "$transport_kind" in
-        hysteria-only)
-          check_xhttp=0
-          check_hysteria=1
-          ;;
-        xhttp-only)
-          if bool_true "$ENABLE_XHTTP" && ! bool_true "$ENABLE_MASKED_BBR" && [[ -z "$EXPECT_HYSTERIA_EXPLICIT" ]]; then
-            check_hysteria=0
-          fi
-          ;;
-        mixed) check_hysteria=1 ;;
-      esac
-    fi
-    xhttp_ready=1
-    hysteria_ready=1
-    if bool_true "$check_xhttp"; then
-      xhttp_upstream_ready || xhttp_ready=0
-      ss -H -ltn 'sport = :443' 2>/dev/null | grep . >/dev/null || xhttp_ready=0
-    fi
-    if bool_true "$check_hysteria"; then
-      udp_port_listening "$HYSTERIA_PORT" || hysteria_ready=0
-    fi
-    if (( core_ready == 1 && xhttp_ready == 1 && hysteria_ready == 1 )) && [[ "$transport_kind" != pending ]]; then
-      break
+      if summary="$(profile_contract)" &&
+         [[ "$summary" =~ $format ]]; then
+        read -r state total xhttp hy public missing routes failed unknown target <<<"$summary"
+        if [[ "$state" != pending && "$missing" == 0 ]] &&
+           { (( ! required )) || [[ ",$hy," == *",$HYSTERIA_PORT,"* ]]; }; then
+          break
+        fi
+      fi
     fi
     (( SECONDS >= deadline )) && break
     sleep 2
   done
-
-  log "Проверяю активные транспорты профиля: xHTTP=$check_xhttp Hysteria=$check_hysteria"
-  if [[ "$transport_kind" == pending ]] && bool_true "$STANDARD_INSTALL"; then
-    profile_not_ready "Панель ещё не передала входы XHTTP или Hysteria 2."
-  fi
-  (( core_ready == 1 )) || profile_not_ready "Xray не запущен под s6: назначьте валидный профиль в панели и проверьте xray-logs."
-
   if bool_true "$ENABLE_XHTTP"; then
     systemctl is-active --quiet nginx.service || die "Nginx для xHTTP не активен."
     nginx -t >/dev/null 2>&1 || die "Nginx xHTTP configuration не проходит nginx -t."
     verify_local_tls_h2_alpn || die "Локальная TLS-проверка Nginx не согласовала HTTP/2 ALPN."
   fi
-  if bool_true "$check_xhttp"; then
-    if ! xhttp_upstream_ready; then
-      profile_not_ready "Нет ожидаемого xHTTP listener ${XHTTP_TCP_PORT:+127.0.0.1:}${XHTTP_TCP_PORT:-$XHTTP_SOCKET}; проверьте listen, port и path=$XHTTP_PATH в панели."
+  (( core_ready == 1 )) || profile_not_ready "Xray не запущен под s6."
+  if [[ "$state" == pending ]]; then
+    profile_not_ready "Панель ещё не передала проверяемый профиль либо локальный API недоступен."
+    return 0
+  fi
+  log "Профиль содержит $total входов, XHTTP $xhttp, Hysteria UDP $hy. Проверено маршрутов $routes."
+  [[ "$missing" == 0 ]] || profile_not_ready "Не подтверждено слушателей Xray ($missing)."
+  [[ "$unknown" == 0 ]] || profile_not_ready "Часть входов или маршрутов требует отдельной проверки ($unknown)."
+  if [[ "$failed" != 0 ]]; then
+    # The local profile also contains disabled hosts. Do not roll back other handlers.
+    PROFILE_VERIFIED=0
+    warn "Недоступны локальные маршруты ($failed из $routes). Сверьте входы со включёнными хостами панели."
+  fi
+  if bool_true "$ENABLE_XHTTP" && [[ "$xhttp" != 0 ]]; then
+    align_local_xhttp "$target"
+    if [[ "$target" != "${XHTTP_TCP_PORT:-socket}" ]] || ! xhttp_upstream_ready; then
+      profile_not_ready "В профиле нет однозначного локального обработчика для заданного пути XHTTP."
     else
-      if [[ -z "$XHTTP_TCP_PORT" ]] && id www-data >/dev/null 2>&1 && \
+      if [[ -z "$XHTTP_TCP_PORT" ]] && id www-data >/dev/null 2>&1 &&
          ! runuser -u www-data -- test -w "$XHTTP_SOCKET"; then
         profile_not_ready "Nginx worker www-data не имеет доступа к xHTTP socket $XHTTP_SOCKET."
       fi
-      verify_local_xhttp_h2_edge || \
-        profile_not_ready "Локальный Nginx→xHTTP self-test не получил ожидаемый HTTP 400 на $XHTTP_PATH."
+      verify_local_xhttp_h2_edge || profile_not_ready "Локальная проверка XHTTP по HTTP/2 не получила HTTP 400."
     fi
   fi
-
-  if bool_true "$check_hysteria"; then
-    # Node 3.x may receive inline certificates from the panel. Host files are
-    # therefore optional; a bound UDP socket is still NOT an authenticated test.
-    udp_port_listening "$HYSTERIA_PORT" || \
-      profile_not_ready "Hysteria не слушает UDP/$HYSTERIA_PORT: проверьте BBR-IN-443 в назначенном профиле."
-    listener_line="$(hysteria_listener_line)"
-    if [[ "$listener_line" == *users:* ]] && ! hysteria_listener_is_expected "$listener_line"; then
-      profile_not_ready "UDP/$HYSTERIA_PORT слушает посторонний процесс вместо RemnaNode/Xray: $listener_line"
-    fi
-    if [[ "$extra_hysteria" == udp8443 ]]; then
-      verify_additional_hysteria_listener
-    fi
+  if (( required )) && [[ ",$hy," != *",$HYSTERIA_PORT,"* ]]; then
+    profile_not_ready "Xray не подтвердил явно заданный порт Hysteria UDP/$HYSTERIA_PORT."
+  fi
+  if [[ ",$public," == *,8443,* ]]; then verify_additional_hysteria_listener; fi
+  if bool_true "$MANAGE_FIREWALL" && [[ "$public" != - ]]; then
+    for port in ${public//,/ }; do
+      if ! port_in_csv "$port" "$PUBLIC_UDP_PORTS"; then
+        warn "Профиль слушает UDP/$port вне списка публичных портов. Проверьте внешние правила доступа."
+      fi
+    done
   fi
 }
 
@@ -7351,17 +7458,6 @@ try:
                        and domains <= set(rule.get('domain', []))
                        and all(hosts.get(domain) == '#3' for domain in domains))
             print('active' if applied else 'missing')
-            raise SystemExit(0)
-        if len(sys.argv) > 1 and sys.argv[1] == 'transports':
-            inbounds = config.get('inbounds', [])
-            hy = [i for i in inbounds if i.get('protocol') == 'hysteria']
-            xh = any((i.get('streamSettings') or {}).get('network') in ('xhttp', 'splithttp')
-                     for i in inbounds)
-            kind = ('mixed' if hy and xh else 'hysteria-only' if hy else
-                    'xhttp-only' if xh else 'pending')
-            extra = any(str(i.get('port')) == '8443' and i.get('listen', '0.0.0.0') in ('0.0.0.0', '::')
-                        for i in hy)
-            print(kind, 'udp8443' if extra else '')
             raise SystemExit(0)
         # Remove accounts and all unrelated fields BEFORE writing to the pipe.
         result = []
@@ -7559,6 +7655,7 @@ write_state() {
     printf 'SAVED_BITTORRENT_POLICY_V2=1\n'
     printf 'SAVED_ENABLE_BBR=%q\n' "$ENABLE_BBR"
     printf 'SAVED_ENABLE_QUIC_TUNING=%q\n' "$ENABLE_QUIC_TUNING"
+    printf 'SAVED_AUTO_GO_LIMIT=%q\n' "$AUTO_GO_LIMIT"
     printf 'SAVED_AUTO_SWAP=%q\n' "$AUTO_SWAP"
     printf 'SAVED_ENABLE_MAINTENANCE=%q\n' "$ENABLE_MAINTENANCE"
     printf 'SAVED_BACKUP_RETENTION=%q\n' "$BACKUP_RETENTION"
@@ -7627,6 +7724,11 @@ legacy_reboot_required() {
 }
 
 print_profile_contract() {
+  if [[ -x "$PROFILE_HEALTH_SCRIPT" ]] && bool_true "$VERIFY_PROFILE_TRANSPORTS" && ! bool_true "$ENABLE_MASKED_BBR"; then
+    printf '\nЛокальные входы и маршруты мастер-панели\n'
+    timeout 18 python3 -IB "$PROFILE_HEALTH_SCRIPT" || warn "Нет результата проверки профиля."
+    return 0
+  fi
   printf '\nПрофиль мастер-панели должен совпадать с runtime-контрактом:\n'
   if bool_true "$ENABLE_MASKED_BBR"; then
     printf '  MASKED-BBR-443: Hysteria 2/UDP/%s, TLS/h3, Firefox, BBR, PMTUD off\n' "$HYSTERIA_PORT"
@@ -7751,8 +7853,11 @@ PY
   if bool_true "$ENABLE_XHTTP"; then
     printf 'xHTTP upstream:  %s\n' "$(xhttp_upstream_ready && echo ready || echo absent)"
   fi
-  if command -v ss >/dev/null 2>&1; then
-    printf 'Hysteria UDP:    %s\n' "$(udp_port_listening "${HYSTERIA_PORT:-443}" && echo listening || echo not-listening)"
+  if [[ -x "$PROFILE_HEALTH_SCRIPT" ]]; then
+    require_trusted_root_file "$PROFILE_HEALTH_SCRIPT"
+    timeout 18 python3 -IB "$PROFILE_HEALTH_SCRIPT" || warn "Нет результата проверки профиля."
+  elif command -v ss >/dev/null 2>&1; then
+    printf 'Configured UDP:  %s\n' "$(udp_port_listening "${HYSTERIA_PORT:-443}" && echo listening || echo not-listening)"
   fi
   if [[ -r "$TLS_DIR/fullchain.pem" ]]; then
     printf 'TLS expires:     %s\n' "$(openssl x509 -in "$TLS_DIR/fullchain.pem" -noout -enddate 2>/dev/null | cut -d= -f2-)"
@@ -7819,7 +7924,7 @@ run_install() {
   # signals must not suspend package hooks or tee below sudo-rs.
   trap '' TTIN TTOU
   create_backup
-  touch "$BACKUP_DIR/transport-backup"
+  touch "$BACKUP_DIR/transport-backup" "$BACKUP_DIR/profile-health-backup"
   install_base_packages
   read_monitor_site
   configure_ssh_protection
@@ -7861,6 +7966,7 @@ run_install() {
   configure_xhttp_socket_guard
   activate_node
   start_xhttp_socket_guard
+  configure_profile_health
   verify_node
   if tokervpn_ip_checks_enabled; then
     case "$(read_live_profile_for_cover_check ip-checks)" in
@@ -7880,6 +7986,9 @@ run_install() {
   record_legacy_reboot_requirement
 
   MUTATION_STARTED=0
+  # Apply only after the installation has committed. The timer retries after boot.
+  log "Автоматическая проверка маршрутов локальных туннелей"
+  timeout 40 python3 -IB "$PROFILE_HEALTH_SCRIPT" --ensure-routes || warn "Маршруты повторно проверит таймер."
   log "Установка Node завершена; готовность клиентского VPN проверяется отдельно"
   show_status
   print_profile_contract
