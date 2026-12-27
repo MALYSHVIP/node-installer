@@ -443,6 +443,61 @@ read_monitor_site
 """, ok=False)
         self.assertFalse((self.root / 'leak').exists())
 
+    def ssh_jail(self, config, socket="", status=0, ok=True, existing=""):
+        jail = Path(tempfile.mkdtemp(dir=self.root)) / "ssh.local"
+        result = self.shell(f"""
+SSH_JAIL={shlex.quote(str(jail))}
+PANEL_IPS=192.0.2.10
+SSH_CONNECTION="192.0.2.11 40000 192.0.2.12 22"
+sshd() {{
+  [[ "$*" == -T ]] || return 2
+  printf '%s\\n' {shlex.quote(config)}
+  return {status}
+}}
+systemctl() {{
+  [[ "$*" == 'show -p ActiveState -p Listen ssh.socket' ]] || return 2
+  printf '%s\\n' {shlex.quote(socket)}
+}}
+existing={shlex.quote(existing)}
+if [[ -n "$existing" ]]; then printf '%s' "$existing" >"$SSH_JAIL"; fi
+prepare_ssh_jail
+cat "$SSH_JAIL"
+""", ok=ok)
+        self.assertEqual(jail.is_file(), ok)
+        return result
+
+    def test_sshd_port_case_and_deduplication(self):
+        for config, expected in (
+                ("port 22", "22"),
+                ("Port 22\nAddressFamily any\nListenAddress [::]:22\nListenAddress 0.0.0.0:22", "22"),
+                ("PORT 3022\nport 2222\nPort 3022\nGatewayPorts no", "3022,2222"),
+                ("port 22\nlistenaddress 0.0.0.0:2222\nListenAddress [::]:2200", "2222,2200"),
+                ("ListenAddress [2001:db8::1]:65535", "65535")):
+            with self.subTest(config=config):
+                out = self.ssh_jail(config).stdout
+                self.assertIn(f"\nport = {expected}\n", out)
+                self.assertIn("ignoreip = 127.0.0.1/8 ::1 192.0.2.10 192.0.2.11", out)
+
+    def test_ssh_socket_must_be_active(self):
+        listeners = "Listen=[::]:4422 (Stream)\nListen=0.0.0.0:4422 (Stream)\nListen=0.0.0.0:123 (Datagram)"
+        for state, expected in (("active", "4422"), ("inactive", "2222")):
+            out = self.ssh_jail("Port 2222", f"ActiveState={state}\n{listeners}").stdout
+            self.assertIn(f"\nport = {expected}\n", out)
+
+    def test_missing_or_invalid_ssh_ports_do_not_guess(self):
+        for config, socket, status in (
+                ("GatewayPorts no", "", 0), ("Port 0", "", 0), ("Port 65536", "", 0),
+                ("Port 2222\nPort 22,tcp", "", 0), ("Port 22", "", 1),
+                ("Port 22", "ActiveState=active\nListen=/tmp/status (Stream)", 0)):
+            with self.subTest(config=config, socket=socket, status=status):
+                result = self.ssh_jail(config, socket, status, ok=False)
+                self.assertIn("[ERROR] Не удалось определить порты SSH", result.stderr)
+
+    def test_existing_ssh_jail_keeps_operator_settings(self):
+        original = "[sshd]\nport = 2200\nmaxretry = 4\n"
+        self.assertEqual(self.ssh_jail("Port 2200", existing=original).stdout, original)
+
+
     def test_fail2ban_reload_waits_for_the_control_socket(self):
         self.shell("""
 SSH_JAIL="$T/ssh.local"

@@ -28,3 +28,19 @@ jobs:
               sudo --version | grep sudo-rs &&
               python3 -m unittest discover -s tests -p "test_*.py" -v
             '
+      - name: Ubuntu 26.10 OpenSSH and Fail2ban configuration
+        run: |
+          docker run --rm --cpus=1 --memory=1g --pids-limit=256 \
+            -v "$PWD/setup-remnanode.sh:/src/setup-remnanode.sh:ro" ubuntu:26.10 bash -ec '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get -o Dpkg::Use-Pty=0 update
+              apt-get -o Dpkg::Use-Pty=0 install -y --no-install-recommends openssh-server fail2ban python3-systemd
+              install -d -m 0755 /run/sshd
+              ssh-keygen -A
+              source /src/setup-remnanode.sh
+              PANEL_IPS=192.0.2.10
+              sshd -T | grep -Ei "^(port|listenaddress) "
+              prepare_ssh_jail
+              grep -Fx "port = 22" "$SSH_JAIL"
+              fail2ban-client -t
+            '

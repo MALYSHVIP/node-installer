@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.26"
+INSTALLER_VERSION="4.1.27"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -4590,11 +4590,50 @@ read_monitor_site() {
   MONITOR_READY=1
 }
 
-configure_ssh_protection() {
-  command -v sshd >/dev/null 2>&1 || return 0
+# OpenSSH may emit "port" or "Port". An explicit ListenAddress can
+# override Port. Accept only numeric TCP ports, never assume port 22.
+ssh_protection_ports() {
+  local config="" socket=""
+  config="$(LC_ALL=C sshd -T)" || {
+    warn "Команда sshd -T завершилась с ошибкой. Проверьте конфигурацию SSH."
+    return 1
+  }
+  # On socket-activated hosts systemd owns the actual listening endpoints.
+  if ! socket="$(LC_ALL=C systemctl show -p ActiveState -p Listen ssh.socket 2>/dev/null)"; then
+    socket=""
+  fi
+  if grep -qx 'ActiveState=active' <<<"$socket"; then
+    config="$(awk '$1 ~ /^Listen=/ && $2 == "(Stream)" {sub(/^Listen=/, "", $1); print "ListenAddress", $1}' <<<"$socket")" || return 1
+  fi
+  LC_ALL=C awk '
+    function add(port, kind) {
+      if (port !~ /^[1-9][0-9]*$/ || length(port) > 5 || port+0 > 65535) {
+        invalid=1
+        return
+      }
+      if (!seen[kind,port]++) ports[kind]=ports[kind] (ports[kind] ? "," : "") port
+    }
+    tolower($1) == "port" {
+      if (NF != 2) invalid=1
+      else add($2, "default")
+    }
+    tolower($1) == "listenaddress" {
+      endpoint=$2
+      sub(/^.*:/, "", endpoint)
+      add(endpoint, "listen")
+    }
+    END {
+      result=ports["listen"] ? ports["listen"] : ports["default"]
+      if (invalid || !result) exit 1
+      print result
+    }
+  ' <<<"$config"
+}
+
+prepare_ssh_jail() {
   local ports="" trusted=""
-  ports="$(sshd -T | awk '$1 == "port" {printf "%s%s", sep, $2; sep=","}')"
-  [[ -n "$ports" ]] || die "Не удалось определить порты SSH для Fail2ban."
+  ports="$(ssh_protection_ports)" || die "Не удалось определить порты SSH для Fail2ban. Проверьте Port и ListenAddress в выводе sshd -T и параметры активного ssh.socket."
+  [[ -n "$ports" ]] && validate_ports_csv "$ports" || die "Недопустимый список портов SSH для Fail2ban."
   # Panel allowlist input has already passed strict IP/CIDR validation.
   trusted="$(printf '%s\n' "$PANEL_IPS" | tr ',' ' ')"
   if [[ -n "${SSH_CONNECTION:-}" ]]; then
@@ -4622,7 +4661,13 @@ ignoreip = 127.0.0.1/8 ::1 $trusted${MONITOR_ADMIN_IP:+ $MONITOR_ADMIN_IP}
 banaction = iptables-multiport
 EOF
     chmod 0644 "$SSH_JAIL"
+    log "Fail2ban для SSH настроен на TCP-порты $ports."
   fi
+}
+
+configure_ssh_protection() {
+  command -v sshd >/dev/null 2>&1 || return 0
+  prepare_ssh_jail
   apt_retry install -y --no-install-recommends fail2ban python3-systemd
   fail2ban-client -t
   systemctl enable --now fail2ban.service
