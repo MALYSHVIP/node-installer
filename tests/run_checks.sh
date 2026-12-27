@@ -10,7 +10,7 @@ for path in Path('bin').iterdir():
     if path.is_file() and path.suffix != '.cjs':
         ast.parse(path.read_text())
 PY
-node --test tests/test_ip_checks_policy.cjs tests/test_profile_scope.cjs
+node --test tests/test_ip_checks_policy.cjs tests/test_profile_scope.cjs tests/test_peer_update.cjs
 bash tests/test_profile_scope.sh
 bash tests/test_installer_contract.sh
 python3 -m unittest discover -s tests -p 'test_*.py' -v

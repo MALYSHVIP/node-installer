@@ -55,6 +55,16 @@ done < <(profile_scope_bindings)
 (( ${#seen[@]} > 0 ))
 
 # Exercise selection with an example address instead of any operator IP.
+# An offline node keeps its earlier comparison but may not opt into live changes.
+(
+  test_address=192.0.2.16
+  COMPARISON_ONLY_ADDRESS="$(printf %s "$test_address" | sha256sum | awk '{print $1}')"
+  profile_scope_target
+  [[ "$PROFILE_SCOPE_PIN" == "$COMPARISON_ONLY_PIN" ]]
+  write_profile_scope_module "$STAGE_DIR/bound.cjs"
+  [[ "$(sha256sum "$STAGE_DIR/bound.cjs" | awk '{print $1}')" == "$COMPARISON_ONLY_SHA256" ]]
+  node -e 'if (require(process.argv[1]).updatePeers({}, {}) !== false) process.exit(1)' "$STAGE_DIR/bound.cjs"
+)
 test_hash="$(printf %s 192.0.2.15 | sha256sum | awk '{print $1}')"
 read -r _ test_pin test_checksum < <(profile_scope_bindings)
 profile_scope_bindings() { printf '%s %s %s\n' "$test_hash" "$test_pin" "$test_checksum"; }

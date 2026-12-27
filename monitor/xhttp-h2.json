@@ -1,0 +1,14 @@
+{
+  "xPaddingBytes": "64-256",
+  "noSSEHeader": true,
+  "scMaxBufferedPosts": 30,
+  "scMaxEachPostBytes": 1000000,
+  "scStreamUpServerSecs": "20-80",
+  "xmux": {
+    "maxConcurrency": "4-8",
+    "cMaxReuseTimes": "12-24",
+    "hMaxRequestTimes": "40-80",
+    "hMaxReusableSecs": "40-60",
+    "hKeepAlivePeriod": 15
+  }
+}

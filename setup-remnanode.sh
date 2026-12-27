@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.23"
+INSTALLER_VERSION="4.1.24"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -59,6 +59,10 @@ XHTTP_GUARD_SCRIPT="/usr/local/sbin/remnanode-xhttp-socket-guard.sh"
 XHTTP_GUARD_SERVICE="/etc/systemd/system/remnanode-xhttp-socket-guard.service"
 XHTTP_GUARD_TIMER="/etc/systemd/system/remnanode-xhttp-socket-guard.timer"
 XHTTP_GUARD_MARKER="/run/remnanode-xhttp-guard.last-restart"
+TRANSPORT_SCRIPT="/usr/local/sbin/toker-sweden-check"
+TRANSPORT_TIMER="/etc/systemd/system/toker-sweden-check.timer"
+TRANSPORT_SERVICE="/etc/systemd/system/toker-sweden-check.service"
+TRANSPORT_LIMIT="/etc/systemd/system/tokervpn-leo-sweden-ss.service.d/70-memory.conf"
 CASCADE_CONFIG="/etc/remnanode/cascade-reconcile.json"
 CASCADE_SCRIPT="/usr/local/sbin/remnanode-cascade-reconcile"
 CASCADE_SERVICE="/etc/systemd/system/remnanode-cascade-reconcile.service"
@@ -1981,6 +1985,8 @@ remnanode-xhttp-socket-guard.timer
 remnanode-xhttp-socket-guard.service
 remnanode-cascade-reconcile.timer
 remnanode-cascade-reconcile.service
+toker-sweden-check.timer
+toker-sweden-check.service
 remnanode-quic-runtime.service
 remnanode-firewall.service
 remnanode-spamhaus-egress-guard.timer
@@ -2020,6 +2026,7 @@ backup_system_paths() {
     "$NGINX_CONF_D_BOOTSTRAP" \
     "$CERT_DEPLOY_HOOK" "$NGINX_CAPACITY_DROPIN" "$MAINTENANCE_SCRIPT" "$MAINTENANCE_SERVICE" \
     "$MAINTENANCE_TIMER" "$XHTTP_GUARD_SCRIPT" "$XHTTP_GUARD_SERVICE" "$XHTTP_GUARD_TIMER" \
+    "$TRANSPORT_SCRIPT" "$TRANSPORT_TIMER" "$TRANSPORT_SERVICE" "$TRANSPORT_LIMIT" \
     "$CASCADE_SCRIPT" "$CASCADE_SERVICE" "$CASCADE_TIMER" \
     "$QUIC_RUNTIME_SCRIPT" "$QUIC_RUNTIME_SERVICE" \
     "$SPAMHAUS_EGRESS_GUARD_SCRIPT" "$SPAMHAUS_EGRESS_GUARD_SERVICE" "$SPAMHAUS_EGRESS_GUARD_TIMER" \
@@ -2487,6 +2494,7 @@ rollback_from_backup() {
   systemctl disable --now remnanode-maintenance.timer >/dev/null 2>&1 || true
   systemctl disable --now remnanode-xhttp-socket-guard.timer >/dev/null 2>&1 || true
   systemctl stop remnanode-xhttp-socket-guard.service >/dev/null 2>&1 || true
+  if [[ -f "$backup/transport-backup" ]]; then systemctl disable --now toker-sweden-check.timer >/dev/null 2>&1 || true; fi
   systemctl disable --now remnanode-cascade-reconcile.timer >/dev/null 2>&1 || true
   systemctl stop remnanode-cascade-reconcile.service >/dev/null 2>&1 || true
   systemctl disable --now remnanode-quic-runtime.service >/dev/null 2>&1 || true
@@ -2517,6 +2525,9 @@ rollback_from_backup() {
   systemctl stop remnanode-firewall.service >/dev/null 2>&1 || true
   cleanup_installer_ufw_rules || true
   cleanup_installer_iptables_runtime || true
+  if [[ -f "$backup/transport-backup" ]]; then
+    rm -f -- "$TRANSPORT_SCRIPT" "$TRANSPORT_TIMER" "$TRANSPORT_SERVICE" "$TRANSPORT_LIMIT"
+  fi
   remove_known_current_files_for_rollback
   rm -rf -- "$TLS_DIR"
   rm -f -- "$PANEL_IPS_FILE"
@@ -2532,6 +2543,9 @@ rollback_from_backup() {
     systemctl start docker.service >/dev/null 2>&1 || rollback_failed=1
   fi
 
+  if [[ -f "$backup/reserve.json" ]]; then
+    node_reserve undo "$backup" || warn "Нельзя безопасно отключить резервную подкачку, проверьте свободную память."
+  fi
   if [[ "$had_swap_file" == "0" ]]; then
     if swapon --show=NAME --noheadings 2>/dev/null | grep -Fx /swapfile-remnanode >/dev/null; then
       if swapoff /swapfile-remnanode >/dev/null 2>&1; then
@@ -2867,6 +2881,93 @@ cleanup_legacy_files() {
 prepare_directories() {
   install -d -m 0750 "$NODE_ROOT" "$TLS_DIR" "$LOG_DIR" "$STATE_DIR"
   install -d -m 0700 "$BACKUP_ROOT"
+}
+
+# The same reserve code is used for one-at-a-time maintenance and cold setup.
+node_reserve() {
+  python3 - "$1" "$2" <<'RESERVEPY'
+"""Small supplemental reserve. Roll back only entries owned by this transaction."""
+import os, shutil, subprocess, sys, json, stat, tempfile
+from pathlib import Path
+swap=Path('/swapfile-tokervpn-reserve')
+tab=Path('/etc/fstab')
+cfg=Path('/etc/sysctl.d/96-remnanode-reserve.conf')
+line=b'/swapfile-tokervpn-reserve none swap sw,nofail 0 0\n'
+setting=b'vm.swappiness = 15\n'
+def run(*a):
+    return subprocess.check_output(a,stderr=subprocess.PIPE,timeout=45).decode().strip()
+def info():
+    return {s.split(':')[0]:int(s.split()[1])//1024 for s in Path('/proc/meminfo').read_text().splitlines() if s.startswith(('MemAvailable:', 'SwapTotal:','MemTotal:'))}
+def size(memory, current, free, fs):
+    if fs!='ext4' or free<12288 or current>=1536 or memory<768:return 0
+    return 2048 if not current else 1536 if current<768 else 1024
+def atomic(p,data):
+    with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as t:
+        t.write(data)
+        t.flush()
+        os.fsync(t.fileno())
+        if p.exists():
+            st=p.stat()
+            os.fchown(t.fileno(),st.st_uid,st.st_gid)
+            os.fchmod(t.fileno(),stat.S_IMODE(st.st_mode))
+    os.replace(t.name,p)
+def active():
+    return str(swap) in run('swapon','--noheadings','--show=NAME').split()
+def undo(state):
+    if not state.exists():return
+    q=json.loads(state.read_bytes())
+    if not swap.exists() or swap.is_symlink() or swap.stat().st_ino!=q['inode']:return
+    if active():
+        used=int(next(l.split()[1] for l in run('swapon','--bytes','--noheadings','--show=NAME,USED').splitlines() if l.split()[0]==str(swap)))
+        if info()['MemAvailable']<used//1048576+256 and used:
+            raise RuntimeError('reserve in use, unsafe to detach')
+        run('swapoff',str(swap))
+    if not tab.is_symlink() and line in tab.read_bytes().splitlines(keepends=True):
+        atomic(tab,b''.join(l for l in tab.read_bytes().splitlines(keepends=True) if l!=line))
+    if q['tune'] and not cfg.is_symlink() and cfg.exists() and cfg.read_bytes()==setting:
+        if run('sysctl','-n','vm.swappiness')=='15':
+            run('sysctl','-q','-w','vm.swappiness='+str(int(q['prev'])))
+        cfg.unlink()
+    swap.unlink()
+    run('systemctl','daemon-reload')
+def install(state):
+    if any(os.path.lexists(p) for p in (state,swap)) or tab.is_symlink() or not tab.is_file():return
+    old=tab.read_bytes()
+    if str(swap).encode() in old:return
+    m=info()
+    amount=size(m['MemTotal'],m['SwapTotal'],shutil.disk_usage('/').free//1048576,run('findmnt','-n','-o','FSTYPE','/'))
+    if not amount:return
+    prev=int(run('sysctl','-n','vm.swappiness'))
+    tune=not os.path.lexists(cfg) and prev==60
+    with swap.open('xb') as f:
+        os.fchmod(f.fileno(),0o600)
+        atomic(state,json.dumps(dict(tune=tune,prev=prev,inode=os.fstat(f.fileno()).st_ino)).encode())
+    try:
+        run('fallocate','-l',str(amount)+'M',str(swap))
+        run('mkswap',str(swap))
+        run('swapon',str(swap))
+        if not active() or tab.read_bytes()!=old:raise RuntimeError('swap or fstab changed')
+        atomic(tab,old+(b'' if old.endswith(b'\n') else b'\n')+line)
+        if tune:
+            with cfg.open('xb') as f:f.write(setting)
+            run('sysctl','-q','-p',str(cfg))
+            if run('sysctl','-n','vm.swappiness')!='15':raise RuntimeError('swappiness')
+        run('systemctl','daemon-reload')
+        if str(swap) not in run('findmnt','--fstab','--types','swap','--noheadings','--output','SOURCE').split():raise RuntimeError('fstab')
+    except BaseException:
+        undo(state)
+        raise
+if __name__=='__main__':
+    os.umask(0o077)
+    {'install':install,'undo':undo}[sys.argv[1]](Path(sys.argv[2])/'reserve.json')
+RESERVEPY
+}
+
+# A soft Go GC target leaves headroom for the OS, Node.js, buffers and Docker.
+node_go_limit() {
+  local mb="$1"
+  [[ "$mb" =~ ^[0-9]+$ ]] && (( mb >= 768 )) || return 0
+  printf '%sMiB' "$((mb * 60 / 100 / 64 * 64))"
 }
 
 configure_small_swap() {
@@ -6268,6 +6369,81 @@ start_xhttp_socket_guard() {
     die "Таймер безопасного восстановления xHTTP socket не запустился."
 }
 
+configure_transport_watch() {
+  # Only for a verified service pair. No shared Xray restart on a probe error.
+  local side="" seconds=120 domain="" unit="tokervpn-leo-sweden-ss.service"
+  local family="" ipaddr="" digest="" hash="" after=""
+  [[ -n "$PROFILE_SCOPE_EXPECTED" ]] || return 0
+  while read -r _ _ family ipaddr _; do
+    [[ "$family" == inet ]] || continue
+    digest="$(printf %s "${ipaddr%/*}" | sha256sum | awk '{print $1}')"
+    case "$digest" in
+      b191feb72db008055d5975b21cbd19fb0448f1a8dde82c38ffd19d123806688f)
+        [[ -z "$side" ]] || return 0
+        hash="$(printf %s "$XHTTP_DOMAIN" | sha256sum | awk '{print $1}')"
+        [[ "$hash" == 8a07bf2f6847f0583b1e9c8e5a12e9b4869bf932698cfaaa6afa6097ebf9318d ]] || return 0
+        side=entry
+        domain="$XHTTP_DOMAIN"
+        after="nginx.service docker.service"
+        ;;
+      3d45d27f806948e9688d4c027ee0403afd15cb964fb35a2c1f11954c9a1b7ec9)
+        [[ -z "$side" ]] || return 0
+        [[ -f /opt/tokervpn/leo-sweden-ss/config.json ]] || return 0
+        systemctl is-enabled --quiet "$unit" || return 0
+        side=exit
+        seconds=60
+        after="$unit"
+        ;;
+    esac
+  done < <(ip -o -4 addr show scope global)
+  [[ -n "$side" ]] || return 0
+  if [[ -e "$TRANSPORT_SCRIPT" ]]; then
+    require_trusted_root_file "$TRANSPORT_SCRIPT"
+    hash="$(sha256sum "$TRANSPORT_SCRIPT" | awk '{print $1}')"
+    case "$hash" in
+      bd610cc1c0376c6e2e5617c201592bba48cfe4c5b2f88002b1e828b73c7408a6|93ee808a1f4ea7ab2c56b2a510eb0e4caf658ffe6884b59c5b3cc12f363ea858) ;;
+      *) warn "Сохранён существующий локальный контроль каскада."; return 0 ;;
+    esac
+  fi
+  install_verified_python_module remnanode-transport-watch "$TRANSPORT_SCRIPT" '93ee808a1f4ea7ab2c56b2a510eb0e4caf658ffe6884b59c5b3cc12f363ea858'
+  if [[ "$side" == exit && ! -e "$TRANSPORT_LIMIT" && ! -L "$TRANSPORT_LIMIT" ]]; then
+    install -d -m 0755 "$(dirname "$TRANSPORT_LIMIT")"
+    printf '[Service]\nMemoryHigh=3000M\nEnvironment=GOMEMLIMIT=2200MiB\n' >"$TRANSPORT_LIMIT"
+    chmod 0644 "$TRANSPORT_LIMIT"
+  fi
+  cat >"$TRANSPORT_SERVICE" <<EOF
+[Unit]
+Description=Verify the dedicated cascade $side
+After=network-online.target $after
+[Service]
+Type=oneshot
+UMask=0077
+StateDirectory=toker-sweden-check
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -B $TRANSPORT_SCRIPT $side $domain
+TimeoutStartSec=40s
+Nice=10
+MemoryMax=168M
+NoNewPrivileges=yes
+PrivateTmp=yes
+EOF
+  cat >"$TRANSPORT_TIMER" <<EOF
+[Unit]
+Description=Recheck the dedicated cascade $side
+[Timer]
+OnBootSec=90s
+OnUnitInactiveSec=${seconds}s
+AccuracySec=3s
+RandomizedDelaySec=5s
+[Install]
+WantedBy=timers.target
+EOF
+  chmod 0644 "$TRANSPORT_SERVICE" "$TRANSPORT_TIMER"
+  systemctl daemon-reload
+  systemctl enable --now toker-sweden-check.timer >/dev/null
+  systemctl is-active --quiet toker-sweden-check.timer || die "Не запустилась проверка каскада."
+}
+
 configure_cascade_reconcile() {
   [[ -e "$CASCADE_CONFIG" || -L "$CASCADE_CONFIG" ]] || return 0
   require_trusted_root_file "$CASCADE_CONFIG"
@@ -6590,36 +6766,42 @@ verify_core_revocation_guard_runtime() {
 # Only the machine that owns the designated IPv4 should fetch or build this
 # overlay. Never infer ownership from DNS, PANEL_IP or a proxy's public IP.
 PROFILE_SCOPE_ADDRESS_SHA256="42e1b74a3f4074815507054cb782355af83c25f9b57923405915d08ea9a4e302"
-PROFILE_SCOPE_MODULE_SHA256="c47f93bc35244f9e9ed103f73b7defa64a4dcef25c9c0c5837744e6a22b6ecc6"
+PROFILE_SCOPE_MODULE_SHA256="8a21e668b21994eae3378d34099d5396476b422dda620d642a247c1de21217fb"
 PROFILE_SCOPE_BASE_SHA256="872939c73c2d09540e795bb320c18d1b30d7bf808da6262beaa6065cc714cee8"
-PROFILE_SCOPE_PATCHED_SHA256="7d401ce033c72c7aef0e8acda7aab1b9154b815160c4829ea8fb2626dea98642"
+PROFILE_SCOPE_PATCHED_SHA256="c6e630044890829ad43323bf6db8ace5c08efb6d62ddbe0f1cc2c0135aea2bce"
 
-PROFILE_SCOPE_MULTI_SHA256="10452b730a54830d63804897c5baaced1f4bfd3b9fd9e28eb8f587267072c9c2"
+PROFILE_SCOPE_MULTI_SHA256="3265e1a2dfcf6623fd91ca435a5f0151fabb113e5c9a661d80f067a4e8b44934"
 PROFILE_SCOPE_PIN=""
 PROFILE_SCOPE_EXPECTED=""
+PEER_UPDATE_SHA256="3bd40ed42eadcb3c8949cd75b9bf546641dca8b2d611209805ace5feb8f5fc6d"
+
+# Keep the previously verified comparison on the remaining offline system.
+# Exclude it from both the resource update and live routing changes.
+COMPARISON_ONLY_ADDRESS="3b47d263352ee5504e1e6fd46308acc893bb4aacdde67df1ff3f60948a584135"
+COMPARISON_ONLY_PIN="e71f3ddc1e7fcd8c81b73a1e970cadc1d2ad33a03e87eb2077ffaba67e34a58e"
+COMPARISON_ONLY_SHA256="4a835ea0978f104a64311ebfb457e1ce76499dc2daa21c6b301824f846cc9d81"
 
 # Each approved installation has independent pins for the local address,
 # panel UUID + sorted listener tags and final module bytes. No wildcard.
 profile_scope_bindings() {
   cat <<'BINDINGS'
-028c52a0d0c58cf372173579367f1e45701cab4857f712dba453c78bd2596438 eef37ecf4e04dd98db32a66cd22cba2245ea6823990d2d235fc85bc64381fda3 872e8d82bf6bb2c35ad715869539182db1de4b24d02b0f7d2158b5c57aa576d7
-3159bb29f00c19f375173fa353ad99e97496a2b3b71075fc14b0a1673f077cb4 38d47ff83c3a1c2e1354384cc3596992dae4d51f38478cee0ea84990d7638db3 2c85756291965594082efdc74dd8962014d86a7bea8733d832f972374e6d48ec
-334accfb51506d46407ca7534c1a9c0f04d0053a8327bac1d2b71c6b0c6c66ea fc8080cc1eefd64534a0444e27bc15fc8f5c506c9341c95986b844c799ef0b7e 93f6880af74cec126c5ff76aed138561946bc3df52b04f098181490d9239831b
-3a3f1ce18533a98cd3e17f21ecfc6d8e727dd1c20fead908b74905b529649361 22609e7595bfc927a770efe7aea4ff34fadf47fbb1bb4d63723c5b9dbd690984 7bdab81db883f23e11206471b6fdf48bc4060b3d12b62f1911bf07570cd29ab7
-3b47d263352ee5504e1e6fd46308acc893bb4aacdde67df1ff3f60948a584135 e71f3ddc1e7fcd8c81b73a1e970cadc1d2ad33a03e87eb2077ffaba67e34a58e 03068c9a96dac1ad5669661f6ca78ba387526d38052f7290685ec3df66996f6e
-3d45d27f806948e9688d4c027ee0403afd15cb964fb35a2c1f11954c9a1b7ec9 982efc0000cdb56c1f1c5c3f3d3682decb654a0f964f8b51159c399731c73d06 7c06d4c07e284bfbd57d69e3cec270ea0acd405333d112c5987e3284d8bd577b
-4f18435c06e49279d9152d54ca4f40e0f724abc81a7a635fb61957e397d914f4 edd5d4402bf63884bfc4b2ae6b402ef70f5dff8b372ce906b94a19f14d2c64b4 21464ca0ccea5c8837ee5eec53f7d2bd7f69ccee126e6f69d69f666a59d283a4
-5d5aac1658513ecff2322af16e6186007038d4ed2392434c1b78266eafe73900 ba8264bcdef68fc3c3c62d7379da3f370bb381fba335cc868c7009a1a0ad78f7 d4266abe5b5820652f9b6f1e31f784737bc0d77f7e537cf8af46f55e0d6eae3c
-5e410e8de4299c37f5039bbfb9cdc0aa0f68c4ce6da3b7c998431c759a798965 14a6a1ac15cc0a026f78fd310155f8892e1bfaa04da5e9f57215611bf6a512cb afd3cea7ee8d56a46a0bbc316a4d01958f03ee45add88df2934524354356f9e2
-759f670b6a7c62945c1c97a7856fdf3d025a5f7d37f35a2dc7d6fd7b07d33403 045b099a117db53a12da6636b3f1db54903fb060ac9759e78d402cb8a9604217 8547f899b377d4e06dd766eddc6c6cb2eadbf63ee7112c41e732efcc83b10d06
-7837cbc6724cb69c96a858518757f37b7ed24c3e35f729568129c1f16146c807 ed73a6b5a3505f09b80c7d3960fcda7ca0afc8772df7b1777d76674df43ee467 6a8c846d2c70b73475ddb36b091f584f7aad78e2d62379d4da1ea3d5a6389796
-88aab5e8900ac55aba34f85c4b1d03133cb57f19307404b2b6011f6ab8688ffe 83c8447ad899a6f329944e1a88a529ed28ccaadcb3823025390f9eb89d2b4468 18d754725d40a6931798e8580f94e3ce7de1318350d7b9a0179bc65abb087910
-8beb80f05ba12948f056f9794f3921a8b3cac1e468ca6d62c7fd5d29fc410012 37f42f7741669dad1d4317c638bf940b0518c8bbb1c9db1701f6952c6df46b85 55fa65ab6c4b1b899d0e6a3ebc15612232fe8e58a3f02557422e0921aad58fd6
-b191feb72db008055d5975b21cbd19fb0448f1a8dde82c38ffd19d123806688f 666b9d77f21e9123a771ac8e5249eabd1c053320f437b3e76a5a45e2f73d8374 86df6e8a47de2f9145a87840fe5e04bbab51330e3561baa9d5db13c67a9a430d
-c5f4659d83b1b06cf7c1676125ca026e21a0d7f5a86cbb84979dab927034313f e4af28c0c5f594aadd55ee84da43995ca05bfa114dd03f93ae927f59bce4a11d dffa18f45a8af9e26f8a2c2b028be8a9756e22bb185f7bd32a6566ccbe162996
-e79ce42fc35d2bfee372b96c09375dbca48099fb6efc47e9bc72d905883794bc d7f7d016a38dea50c2143498d5658bf954a052bf4731dd1f87ee28c5558b33ed 88acbb939c2e6db4ceec0de4ae530bfe6653ccc6a80b700ee60d26ff2d7e97da
-f93282b2438ea530a91f04eb30ca1273b8ffcfe8b689922e7b2bb9433f49a385 4aafd3082c42719d112180d4b7b9879980dd601a9ac6e8a7a29bb89677756843 1e86b97b8ba7210e2e3a761a8d4397a7426dbfac259a9a4a730b2a3828938b4d
-fc23e79882f601ac52f3a28afbbbc8c9b301b0b38287cb613e2fc6bf2b6b1d8b 16e6c71c5931f13da1f22ec08bb8989aa718872369e9aaa40617092c5d38d4ae fd254b9d2157c87e076c6f4853fba1c319e9e5ebe034ad2768745c7aba54ddd2
+028c52a0d0c58cf372173579367f1e45701cab4857f712dba453c78bd2596438 eef37ecf4e04dd98db32a66cd22cba2245ea6823990d2d235fc85bc64381fda3 c81dac5bed6cae6253a93a75874a9fa8ef74d8f8ea9f70630301831173ced40a
+0593610fe373f02c3aba5a99887f6b7917cc91cd2e95e8b219f4277cf2ac72fe e4af28c0c5f594aadd55ee84da43995ca05bfa114dd03f93ae927f59bce4a11d b448ae64b2f59fcc33c761777f07e07ad63ba62ffafda731d80fa070cbd03522
+3159bb29f00c19f375173fa353ad99e97496a2b3b71075fc14b0a1673f077cb4 38d47ff83c3a1c2e1354384cc3596992dae4d51f38478cee0ea84990d7638db3 707c37301287d0c0fbf98e94efcf4dd829ee2c0174c33321f16524e842507a58
+334accfb51506d46407ca7534c1a9c0f04d0053a8327bac1d2b71c6b0c6c66ea fc8080cc1eefd64534a0444e27bc15fc8f5c506c9341c95986b844c799ef0b7e be8012365ced1eeabd60c09ceeb939a449af4b8d8c16dca576fafd846ff2a597
+3a3f1ce18533a98cd3e17f21ecfc6d8e727dd1c20fead908b74905b529649361 22609e7595bfc927a770efe7aea4ff34fadf47fbb1bb4d63723c5b9dbd690984 b518d632c8373c80b0274dcd7b8cd33bfa1317f0869b8f5a4dcf8b6ae077ac3c
+3d45d27f806948e9688d4c027ee0403afd15cb964fb35a2c1f11954c9a1b7ec9 982efc0000cdb56c1f1c5c3f3d3682decb654a0f964f8b51159c399731c73d06 c5e158b3048c31c6822d795d295f0b2518c27cbe8b1b77efbf2fe03d7abcb8f4
+4f18435c06e49279d9152d54ca4f40e0f724abc81a7a635fb61957e397d914f4 edd5d4402bf63884bfc4b2ae6b402ef70f5dff8b372ce906b94a19f14d2c64b4 d19207bc208cd99d448dcd64aa7e047b39398dc9c60579018141650ff2d0df05
+5d5aac1658513ecff2322af16e6186007038d4ed2392434c1b78266eafe73900 ba8264bcdef68fc3c3c62d7379da3f370bb381fba335cc868c7009a1a0ad78f7 f5854251d321315486de1ac714c88874013cec7abae714ba2512d19e6e73b188
+5e410e8de4299c37f5039bbfb9cdc0aa0f68c4ce6da3b7c998431c759a798965 14a6a1ac15cc0a026f78fd310155f8892e1bfaa04da5e9f57215611bf6a512cb 3415869664ad00d30c2778ca5a39712678b66fddb8842810503b433d8f8018e9
+759f670b6a7c62945c1c97a7856fdf3d025a5f7d37f35a2dc7d6fd7b07d33403 045b099a117db53a12da6636b3f1db54903fb060ac9759e78d402cb8a9604217 87edc2c5d2e2dbd19861f8122bfe603468968520762978b031a4c8571989ec86
+7837cbc6724cb69c96a858518757f37b7ed24c3e35f729568129c1f16146c807 ed73a6b5a3505f09b80c7d3960fcda7ca0afc8772df7b1777d76674df43ee467 12cae1373383df8514431b5e054db08c9faf28f1fb837811f5a7553b712099da
+88aab5e8900ac55aba34f85c4b1d03133cb57f19307404b2b6011f6ab8688ffe 83c8447ad899a6f329944e1a88a529ed28ccaadcb3823025390f9eb89d2b4468 1401f75d2085df6b799f7a73c0ef9a10b40d5d1fe95fcf381277170ce2c1faee
+8beb80f05ba12948f056f9794f3921a8b3cac1e468ca6d62c7fd5d29fc410012 c42c36f63d97c3a077aeb9b25a5e9bb7653047ff89800fad6be7bb2d95214327 4b1a6ec37f5ed4e352838506833ca6c863dc900457546f01fa595bbff4d07682
+b191feb72db008055d5975b21cbd19fb0448f1a8dde82c38ffd19d123806688f 4a6ec338a8021b3b4a17b35b41719d12e92b862c64924013a1821ba1beb16105 e5a3a76da2fa25a7aee321788da9f30a36d31aac4734c79aa8e7013ae975ca66
+e79ce42fc35d2bfee372b96c09375dbca48099fb6efc47e9bc72d905883794bc d7f7d016a38dea50c2143498d5658bf954a052bf4731dd1f87ee28c5558b33ed 26eb68f0b8d4d0544581ed1d1a975de243e2812e86dfe873fe0d4c538437e9b9
+f93282b2438ea530a91f04eb30ca1273b8ffcfe8b689922e7b2bb9433f49a385 4aafd3082c42719d112180d4b7b9879980dd601a9ac6e8a7a29bb89677756843 da56530f290a0361101c0fbd4ca088f5f00de86aff81b9df2873f22a3fbbb42f
+fc23e79882f601ac52f3a28afbbbc8c9b301b0b38287cb613e2fc6bf2b6b1d8b 16e6c71c5931f13da1f22ec08bb8989aa718872369e9aaa40617092c5d38d4ae 5d066fce8161e02f0a33e689339c143934601c304b97ae7f0ca72613f7f5e11b
 BINDINGS
 }
 
@@ -6636,6 +6818,11 @@ profile_scope_target() {
     digest="$(printf '%s' "${address%/*}" | sha256sum | awk '{print $1}')"
     if [[ "$digest" == "$PROFILE_SCOPE_ADDRESS_SHA256" ]]; then
       PROFILE_SCOPE_EXPECTED="$PROFILE_SCOPE_MODULE_SHA256"
+      return 0
+    fi
+    if [[ "$digest" == "$COMPARISON_ONLY_ADDRESS" ]]; then
+      PROFILE_SCOPE_PIN="$COMPARISON_ONLY_PIN"
+      PROFILE_SCOPE_EXPECTED="$COMPARISON_ONLY_SHA256"
       return 0
     fi
     while read -r host pin expected; do
@@ -6656,7 +6843,12 @@ write_profile_scope_module() {
     fetch_verified_module tokervpn-profile-scope.cjs "$dest" "$PROFILE_SCOPE_MODULE_SHA256"
   else
     fetch_verified_module tokervpn-profile-multi.cjs "$template" "$PROFILE_SCOPE_MULTI_SHA256"
-    sed "s/__NODE_PIN__/$PROFILE_SCOPE_PIN/" "$template" >"$dest"
+    if [[ "$PROFILE_SCOPE_PIN" == "$COMPARISON_ONLY_PIN" ]]; then
+      sed -e "s/__NODE_PIN__/$PROFILE_SCOPE_PIN/" -e '/^module\.exports={capture,unchanged};$/q' "$template" >"$dest"
+      printf '%s\n' 'module.exports.updatePeers = () => false;' >>"$dest"
+    else
+      sed "s/__NODE_PIN__/$PROFILE_SCOPE_PIN/" "$template" >"$dest"
+    fi
   fi
   [[ "$(sha256sum "$dest" | awk '{print $1}')" == "$PROFILE_SCOPE_EXPECTED" ]] ||
     die "Модуль сравнения профиля не совпадает с проверенной версией."
@@ -6673,21 +6865,11 @@ if hashlib.sha256(raw).hexdigest() != sys.argv[2]:
     raise SystemExit("Unsupported RemnaNode bundle for local profile comparison")
 source = raw.decode()
 edits = [
-    ('case 6:return c=g.sent(),_=generate_api_config_generateApiConfig(',
-     'case 6:return c=g.sent(),this.internalService.profileScopeActive=null,'
-     'this.profileScopeCandidate=require("./tokervpn-profile-scope.cjs").capture(e),'
-     '_=generate_api_config_generateApiConfig('),
-    ('case 13:return this.isXrayOnline=!0,',
-     'case 13:return this.internalService.profileScopeActive=this.profileScopeCandidate,'
-     'this.logger.log(this.profileScopeCandidate?"[profile-scope] local profile comparison active":'
-     '"[profile-scope] native profile comparison"),this.isXrayOnline=!0,'),
-    ('this.internalService.isNeedRestartCore(e.internals.hashes)',
-     'this.internalService.isNeedRestartCore(e.internals.hashes,e)'),
+    ('case 6:return c=g.sent(),_=generate_api_config_generateApiConfig(', 'case 6:return c=g.sent(),this.internalService.profileScopeActive=null,this.profileScopeCandidate=require("./tokervpn-profile-scope.cjs").capture(e),_=generate_api_config_generateApiConfig('),
+    ('case 13:return this.isXrayOnline=!0,', 'case 13:return this.internalService.profileScopeActive=this.profileScopeCandidate,this.logger.log(this.profileScopeCandidate?"[profile-scope] local profile comparison active":"[profile-scope] native profile comparison"),this.isXrayOnline=!0,'),
+    ('this.internalService.isNeedRestartCore(e.internals.hashes)', 'this.internalService.isNeedRestartCore(e.internals.hashes,e)'),
     ('function isNeedRestartCore(e){', 'function isNeedRestartCore(e,profileScopeRequest){'),
-    ('if(e.emptyConfig!==this.emptyConfigHash)return this.logger.warn("Detected changes in Xray Core base configuration"),!0;',
-     'if(e.emptyConfig!==this.emptyConfigHash){if(!require("./tokervpn-profile-scope.cjs").unchanged('
-     'this.profileScopeActive,profileScopeRequest))return this.logger.warn("Detected changes in Xray Core base configuration"),!0;'
-     'this.logger.log("[profile-scope] shared profile changed outside this node; checking users");}'),
+    ('if(e.emptyConfig!==this.emptyConfigHash)return this.logger.warn("Detected changes in Xray Core base configuration"),!0;', 'if(e.emptyConfig!==this.emptyConfigHash){if(!require("./tokervpn-profile-scope.cjs").unchanged(this.profileScopeActive,profileScopeRequest)){if(!require("./tokervpn-profile-scope.cjs").updatePeers(this,profileScopeRequest))return this.logger.warn("Detected changes in Xray Core base configuration"),!0;this.logger.log("[profile-scope] SSH address lists applied live");}else this.logger.log("[profile-scope] shared profile changed outside this node; checking users");}'),
 ]
 for old, new in edits:
     if source.count(old) != 1:
@@ -6707,7 +6889,7 @@ prepare_profile_scope_image() {
   local -a isolated=(run --rm --network none --read-only --cap-drop ALL --security-opt=no-new-privileges)
   [[ "$base_id" =~ ^sha256:[a-f0-9]{64}$ && "$CORE_REVOCATION_SHA256" =~ ^[a-f0-9]{64}$ ]] ||
     die "Для сравнения профиля требуется проверенный базовый образ."
-  key="$(printf '%s\n' "$base_id" "$PROFILE_SCOPE_PATCHED_SHA256" "$PROFILE_SCOPE_EXPECTED" | sha256sum | awk '{print $1}')"
+  key="$(printf '%s\n' "$base_id" "$PROFILE_SCOPE_PATCHED_SHA256" "$PROFILE_SCOPE_EXPECTED" "$PEER_UPDATE_SHA256" | sha256sum | awk '{print $1}')"
   image="remnanode-profile-scope:$key"
   if ! docker image inspect "$image" >/dev/null 2>&1; then
     (( RESUME_TLS == 0 )) || die "Нет локального образа сравнения профиля. Запустите обычную установку."
@@ -6717,10 +6899,11 @@ prepare_profile_scope_image() {
     patch_profile_scope "$context/main.js"
     write_profile_scope_module "$context/$module"
     chmod 0755 "$context/main.js"
-    chmod 0644 "$context/$module"
+    fetch_verified_module tokervpn-peer-update.cjs "$context/tokervpn-peer-update.cjs" "$PEER_UPDATE_SHA256"
+    chmod 0644 "$context/$module" "$context/tokervpn-peer-update.cjs"
     [[ "$(docker image inspect --format '{{.Id}}' "$base")" == "$base_id" ]] ||
       die "Базовый образ изменился до сборки локального сравнения профиля."
-    printf 'FROM %s\nCOPY main.js %s /opt/app/dist/\n' "$base" "$module" >"$context/Dockerfile"
+    printf 'FROM %s\nCOPY main.js %s tokervpn-peer-update.cjs /opt/app/dist/\n' "$base" "$module" >"$context/Dockerfile"
     docker build --network none --pull=false -t "$image" "$context"
   fi
   id="$(docker image inspect --format '{{.Id}}' "$image")"
@@ -6735,11 +6918,12 @@ if scoped['RootFS']['Layers'][:-1] != base['RootFS']['Layers'] or scoped['Config
 PY
   # Verify the exact same artifacts on a cold install and a cache hit.
   printf '%s  %s\n' "$PROFILE_SCOPE_PATCHED_SHA256" /opt/app/dist/main.js \
-    "$PROFILE_SCOPE_EXPECTED" "/opt/app/dist/$module" "$CORE_REVOCATION_SHA256" /usr/local/bin/xray |
+    "$PROFILE_SCOPE_EXPECTED" "/opt/app/dist/$module" "$PEER_UPDATE_SHA256" /opt/app/dist/tokervpn-peer-update.cjs "$CORE_REVOCATION_SHA256" /usr/local/bin/xray |
     timeout 30 docker "${isolated[@]}" -i --entrypoint sha256sum "$id" -c -
   timeout 30 docker "${isolated[@]}" --entrypoint node "$id" --check /opt/app/dist/main.js
   timeout 30 docker "${isolated[@]}" --entrypoint node "$id" -e \
     'const s=require("/opt/app/dist/tokervpn-profile-scope.cjs"); if(s.capture({})!==null || s.unchanged(null,{})) process.exit(1)'
+  timeout 30 docker "${isolated[@]}" --entrypoint node "$id" --check /opt/app/dist/tokervpn-peer-update.cjs
   SELECTED_IMAGE="$image"
   SELECTED_IMAGE_ID="$id"
   log "Локальное сравнение профиля подготовлено. Активация зависит от UUID ноды и параметров входа."
@@ -6766,7 +6950,7 @@ tokervpn_ip_checks_enabled() {
 
 render_node_files() {
   local shm_mount="" policy_mount=""
-  local setting="" value=""
+  local setting="" value="" go_limit=""
 
   STAGE_DIR="$(mktemp -d /tmp/remnanode-stage.XXXXXX)"
   chmod 0700 "$STAGE_DIR"
@@ -6786,6 +6970,10 @@ render_node_files() {
     printf 'SECRET_KEY=%s\n' "$SECRET_VALUE"
     if tokervpn_ip_checks_enabled; then
       printf 'NODE_OPTIONS=--require=%s\n' "$IP_CHECKS_CONTAINER_FILE"
+    fi
+    if [[ -n "$PROFILE_SCOPE_EXPECTED" && "$PROFILE_SCOPE_PIN" != "$COMPARISON_ONLY_PIN" ]]; then
+      go_limit="$(node_go_limit "$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)")"
+      if [[ -n "$go_limit" ]]; then printf 'GOMEMLIMIT=%s\n' "$go_limit"; fi
     fi
     # Only documented Node 3.4.1 booleans may be carried forward. Never inherit
     # old CUSTOM_CORE_URL, patched entrypoints or generated internal tokens.
@@ -7631,6 +7819,7 @@ run_install() {
   # signals must not suspend package hooks or tee below sudo-rs.
   trap '' TTIN TTOU
   create_backup
+  touch "$BACKUP_DIR/transport-backup"
   install_base_packages
   read_monitor_site
   configure_ssh_protection
@@ -7641,6 +7830,9 @@ run_install() {
   DEFER_DOCKER_START=0
   # The verified Hysteria patch is compiled before node files are rendered.
   # Low-memory VPSes therefore need their requested swap before this step.
+  if bool_true "$AUTO_SWAP" && profile_scope_target && [[ "$PROFILE_SCOPE_PIN" != "$COMPARISON_ONLY_PIN" ]]; then
+    node_reserve install "$BACKUP_DIR"
+  fi
   configure_small_swap
   validate_panel_ips_strict
   validate_secret_payload
@@ -7682,6 +7874,7 @@ run_install() {
   cleanup_legacy_bittorrent_runtime
   refresh_dns_reflection_guard_runtime
   configure_cascade_reconcile
+  configure_transport_watch
   write_state
   restore_security_timers_if_legacy
   record_legacy_reboot_requirement

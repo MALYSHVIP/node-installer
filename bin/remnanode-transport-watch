@@ -1,0 +1,145 @@
+#!/usr/bin/python3
+"""Check only Sweden resources. Never restart shared Xray for a failed probe."""
+import os,subprocess as sp,sys,time,json,re,tempfile,ssl,socket
+from pathlib import Path
+os.umask(0o077)
+import hashlib,stat
+ENTRY=TARGET=DOMAIN=''
+ENTRY_HASH,EXIT_HASH,DOMAIN_HASH=('b191feb72db008055d5975b21cbd19fb0448f1a8dde82c38ffd19d123806688f', '3d45d27f806948e9688d4c027ee0403afd15cb964fb35a2c1f11954c9a1b7ec9', '8a07bf2f6847f0583b1e9c8e5a12e9b4869bf932698cfaaa6afa6097ebf9318d')
+def digest(x):
+ return hashlib.sha256(x.encode()).hexdigest()
+def trusted(path):
+ st=path.lstat()
+ require(stat.S_ISREG(st.st_mode) and not st.st_uid and not st.st_mode&0o022,'unsafe file')
+def load_role(role,domain):
+ global ENTRY,TARGET,DOMAIN
+ local=run('ip','-o','-4','addr','show','scope','global')
+ addresses=re.findall(r' inet ([0-9.]+)/',local)
+ if role=='entry':
+  ENTRY,=[x for x in addresses if digest(x)==ENTRY_HASH]
+  require(digest(domain)==DOMAIN_HASH,'domain')
+  DOMAIN=domain
+  TARGET=read_peer()['settings']['servers'][0]['address']
+ elif role=='exit':
+  TARGET,=[x for x in addresses if digest(x)==EXIT_HASH]
+  for name in ('config.json','firewall.nft','firewall'):trusted(FOLDER/name)
+  rules=(FOLDER/'firewall.nft').read_text()
+  ENTRY,=set(re.findall(r'ip saddr != ([0-9.]+) counter drop',rules))
+ else:raise ValueError('role')
+ require(digest(TARGET)==EXIT_HASH and digest(ENTRY)==ENTRY_HASH,'peer mismatch')
+UNIT='tokervpn-leo-sweden-ss.service'
+FOLDER=Path('/opt/tokervpn/leo-sweden-ss')
+TAG='SWEDEN-LEO-SS'
+STATE=Path('/var/lib/toker-sweden-check')
+def run(*a,timeout=8,data=None):
+ p=sp.run(a,text=True,capture_output=True,timeout=timeout,input=data)
+ return p.stdout if not p.returncode else ''
+def require(ok,stage):
+ if not ok:raise RuntimeError(stage)
+def save(p,txt):
+ tmp=p.with_suffix('.new')
+ tmp.write_text(txt);os.replace(tmp,p)
+def guarded():
+ s=run('nft','list','table','inet','tokervpn_leo_sweden_ss')
+ return ('hook input' in s and any(('ip daddr '+TARGET) in l and 'th dport 29742' in l and 'tcp' in l and 'udp' in l and 'ip saddr != '+ENTRY in l and l.endswith(' drop') for l in s.splitlines()))
+def active():
+ return run('systemctl','is-active',UNIT).strip()=='active'
+def ready():
+ s=run('ss','-Hlnutp','sport = :29742').splitlines()
+ pid=run('systemctl','show',UNIT,'-p','MainPID','--value').strip()
+ return pid.isdigit() and pid!='0' and all(any(l.startswith(v) and TARGET+':29742 ' in l and 'pid='+pid+',' in l for l in s) for v in ('tcp','udp'))
+def exit_check():
+ cfg=json.loads((FOLDER/'config.json').read_text())
+ b,=cfg['inbounds']
+ require(b['protocol']=='shadowsocks' and b['listen']==TARGET and b['port']==29742 and b['settings']['network']=='tcp,udp' and cfg['outbounds'][0]['sendThrough']==TARGET,'exit config')
+ rules=(FOLDER/'firewall.nft').read_text()
+ require(('ip saddr != '+ENTRY+' counter drop') in rules and 'th dport 29742' in rules and ('ip daddr '+TARGET) in rules,'firewall policy')
+ if not guarded():
+  sp.run([str(FOLDER/'firewall')],timeout=7,check=True,capture_output=True)
+  require(guarded(),'firewall restore')
+  print('Sweden peer rule restored')
+ if not (active() and ready()):
+  time.sleep(4)
+  if not (active() and ready()):
+   last=STATE/'last-action'
+   require(not last.exists() or time.time()-last.stat().st_mtime>300,'cooldown')
+   require(run('systemctl','is-enabled',UNIT).strip()=='enabled','unit disabled')
+   state=run('systemctl','show',UNIT,'-p','ActiveState','--value').strip()
+   require(state in ('failed','inactive','active'),'service changing')
+   save(last,str(int(time.time())))
+   cmd='restart' if state=='active' else 'start'
+   sp.run(['systemctl',cmd,UNIT],timeout=16,check=True,capture_output=True)
+   time.sleep(2)
+   print('Recovered dedicated exit service')
+ require(guarded() and active() and ready(),'exit not ready')
+ return 'exit TCP UDP and peer rule OK'
+def read_peer():
+ cmd=run('docker','top','remnanode','-eo','pid,args')
+ m=re.search(r'-config @([^: ]+):/internal/get-config\?token=([a-zA-Z0-9]+)',cmd)
+ require(m,'node config unavailable')
+ text=run('curl','-q','--noproxy','*','-fsS','--max-time','6','--abstract-unix-socket',m[1],'-K','-',data='url = "http://localhost/internal/get-config?token='+m[2]+'"\n')
+ c=json.loads(text)
+ for name in ('SE-LEO-XHTTP-443','SE-LEO-HY2-4442'):
+  require(any(i['tag']==name for i in c['inbounds']) and any(name in r.get('inboundTag',[]) and r.get('outboundTag')==TAG for r in c['routing']['rules']),'binding changed')
+ v,=[o for o in c['outbounds'] if o['tag']==TAG]
+ s,=v['settings']['servers']
+ return v
+def live_transport():
+ v=read_peer()
+ s,=v['settings']['servers']
+ require(v['protocol']=='shadowsocks' and s['address']==TARGET and s['port']==29742 and 'proxySettings' not in v,'peer changed')
+ return v
+def probe():
+ x=live_transport()
+ pid,=run('pgrep','-x','rw-core').split()
+ require(pid.isdigit(),'core')
+ def free():
+  with socket.socket() as s:
+   s.bind(('127.0.0.1',0))
+   return s.getsockname()[1]
+ servers=['ipv4.icanhazip.com','ipinfo.io']
+ ports=[free(),free()]
+ require(ports[0]!=ports[1],'ports')
+ cfg={'log':{'loglevel':'none','access':'none'},'inbounds':[dict(protocol='dokodemo-door',tag='check'+str(i),listen='127.0.0.1',port=ports[i],settings=dict(address=name,port=443,network='tcp')) for i,name in enumerate(servers)],'outbounds':[x]}
+ with tempfile.TemporaryDirectory(dir='/run',prefix='se-test-') as d:
+  f=Path(d)/'transport.json'
+  f.write_text(json.dumps(cfg))
+  p=sp.Popen(['/proc/'+pid+'/exe','run','-c',str(f)],stdout=sp.DEVNULL,stderr=sp.DEVNULL,env={**os.environ,'GOMEMLIMIT':'48MiB','GOMAXPROCS':'1'})
+  try:
+   time.sleep(.65)
+   require(p.poll() is None,'test client')
+   for i,name in enumerate(servers):
+    route=name+':443:127.0.0.1:'+str(ports[i])
+    body=run('curl','-q','-fsS','--noproxy','*','--max-time','7','--connect-to',route,'https://'+name+('/ip' if i else '/'),timeout=9).strip()
+    if body==TARGET:return
+   raise RuntimeError('exit IP check')
+  finally:
+   if p.poll() is None:
+    p.terminate()
+    try:p.wait(timeout=3)
+    except sp.TimeoutExpired:p.kill();p.wait()
+def entry_check():
+ path='/dev/shm/xrxh-stable.socket'
+ require(Path(path).is_socket() and path in run('ss','-Hxlpn'),'XHTTP socket')
+ ctx=ssl.create_default_context()
+ ctx.set_alpn_protocols(['h2'])
+ with socket.create_connection(('127.0.0.1',443),timeout=4) as raw:
+  with ctx.wrap_socket(raw,server_hostname=DOMAIN) as tls:
+   require(tls.selected_alpn_protocol()=='h2','TLS HTTP2')
+ probe()
+ return 'entry TLS h2 socket and Shadowsocks IP '+TARGET+' OK'
+def main(side):
+ try:
+  result={'entry':entry_check,'exit':exit_check}[side]()
+  ok=True
+ except Exception as e:
+  result=str(e) if type(e)==RuntimeError else type(e).__name__
+  ok=False
+ stamp=STATE/'last.json'
+ old=json.loads(stamp.read_text()) if stamp.exists() else {}
+ save(stamp,json.dumps(dict(ok=ok,message=result,t=int(time.time()),successes=old.get('successes',0)+int(ok),fails=0 if ok else old.get('fails',0)+1)))
+ print(result)
+ return 0 if ok else 1
+if __name__=='__main__':
+ load_role(sys.argv[1],sys.argv[2] if len(sys.argv)>2 else '')
+ sys.exit(main(sys.argv[1]))

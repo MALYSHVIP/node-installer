@@ -62,3 +62,6 @@ function unchanged(previous, request) {
   return typeof previous === 'string' && previous === capture(request);
 }
 module.exports = {capture, unchanged};
+
+module.exports.updatePeers = (state, req) =>
+  require('./tokervpn-peer-update.cjs').updatePeers(state, req, module.exports);
