@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.27"
+INSTALLER_VERSION="4.1.28"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -92,6 +92,7 @@ SSH_PEERS_PUBLIC_KEY="/etc/remnanode/ssh-peers-signing.pub"
 SSH_PEERS_TOKEN="/etc/remnanode/ssh-peers-token"
 SSH_PEERS_NODE_IP="/etc/remnanode/ssh-peers-node-ip"
 MONITOR_SITE="/etc/remnanode-monitor.conf"
+PROFILE_SCOPE_FILE="/etc/remnanode/installer-scope"
 MONITOR_READY=0
 MONITOR_AUTO_PANEL=""
 MONITOR_ADMIN_IP=""
@@ -1140,7 +1141,7 @@ normalize_xhttp_path() {
 }
 
 validate_xhttp() {
-  validate_domain "$XHTTP_DOMAIN" || die "Некорректный XHTTP_DOMAIN: $XHTTP_DOMAIN"
+  validate_domain "$XHTTP_DOMAIN" || die "Некорректный XHTTP_DOMAIN."
   normalize_xhttp_path
   [[ "$XHTTP_PATH" =~ ^/[A-Za-z0-9._~/-]+/$ ]] || die "Некорректный XHTTP_PATH."
   [[ "$XHTTP_PATH" != *..* && "$XHTTP_PATH" != *//* ]] || die "Опасный XHTTP_PATH."
@@ -1231,7 +1232,7 @@ validate_settings() {
     [[ "$HYSTERIA_PORT" == 443 ]] || die "Проверенная masked-BBR схема требует HYSTERIA_PORT=443."
     bool_true "$ENABLE_QUIC_TUNING" && \
       die "Masked BBR несовместим с принудительным --quic-tuning: рабочая схема сохраняет штатные offload/qdisc."
-    validate_domain "$MASKED_BBR_DOMAIN" || die "Некорректный MASKED_BBR_DOMAIN: $MASKED_BBR_DOMAIN"
+    validate_domain "$MASKED_BBR_DOMAIN" || die "Некорректный MASKED_BBR_DOMAIN."
     if bool_true "$ENABLE_XHTTP" && [[ "$XHTTP_DOMAIN" != "$MASKED_BBR_DOMAIN" ]]; then
       die "Совместный masked BBR + xHTTP должен использовать один домен: UDP/443 обслуживает Hysteria, TCP/443 — Nginx/xHTTP."
     fi
@@ -1583,7 +1584,7 @@ collect_inputs() {
         validate_domain "$MASKED_BBR_DOMAIN" || warn "Введите корректный домен без https:// и пути."
       done
     fi
-    validate_domain "$MASKED_BBR_DOMAIN" || die "Некорректный MASKED_BBR_DOMAIN: $MASKED_BBR_DOMAIN"
+    validate_domain "$MASKED_BBR_DOMAIN" || die "Некорректный MASKED_BBR_DOMAIN."
     for required_port in 80 443; do
       if ! port_in_csv "$required_port" "$PUBLIC_TCP_PORTS"; then
         [[ -n "$PUBLIC_TCP_PORTS" ]] && PUBLIC_TCP_PORTS="$required_port,$PUBLIC_TCP_PORTS" || PUBLIC_TCP_PORTS="$required_port"
@@ -1820,7 +1821,7 @@ print_plan() {
     printf '  Hysteria revoke:  isolated TCP/UDP/VLESS self-test; automatic verified patch if needed\n'
   fi
   printf '  node port:        %s/tcp\n' "$NODE_PORT"
-  printf '  panel sources:    %s\n' "$PANEL_IPS"
+  printf '  panel sources:    (hidden)\n'
   printf '  firewall:         %s\n' "$MANAGE_FIREWALL"
   printf '  public TCP ports: %s\n' "${PUBLIC_TCP_PORTS:-none}"
   printf '  public UDP ports: %s\n' "${PUBLIC_UDP_PORTS:-none}"
@@ -1841,11 +1842,11 @@ print_plan() {
   printf '  Hysteria check:   %s, udp/%s\n' "$EXPECT_HYSTERIA" "$HYSTERIA_PORT"
   if bool_true "$ENABLE_MASKED_BBR"; then
     printf '  masked BBR:       Hysteria 2 + TLS/h3 + BBR + Salamander (no GECKO)\n'
-    printf '  masked domain:    %s\n' "$MASKED_BBR_DOMAIN"
+    printf '  masked domain:    (hidden)\n'
     printf '  mobile profile:   disablePathMTUDiscovery=true; normal offload/qdisc preserved\n'
   fi
   if bool_true "$ENABLE_XHTTP"; then
-    printf '  xHTTP domain:     %s\n' "$XHTTP_DOMAIN"
+    printf '  xHTTP domain:     (hidden)\n'
     printf '  xHTTP path:       %s\n' "$XHTTP_PATH"
     printf '  xHTTP upstream:  %s\n' "${XHTTP_TCP_PORT:+127.0.0.1:}${XHTTP_TCP_PORT:-$XHTTP_SOCKET}"
     printf '  xHTTP transport:  HTTP/2 over TLS (HTTP/3 disabled)\n'
@@ -2070,7 +2071,7 @@ backup_system_paths() {
     "$SSH_PEERS_SCRIPT" "$SSH_PEERS_FILE" "$SSH_PEERS_SERVICE" "$SSH_PEERS_NETWORKS_SCRIPT" \
     "$SSH_PEERS_OUTBOUND_DROPIN" "$SSH_PEERS_SPAMHAUS_DROPIN" \
     "$SSH_PEERS_PULL_SCRIPT" "$SSH_PEERS_PULL_SERVICE" "$SSH_PEERS_PULL_TIMER" \
-    "$MONITOR_SITE" "$SSH_PEERS_PUBLIC_KEY" "$SSH_PEERS_TOKEN" "$SSH_PEERS_NODE_IP" \
+    "$PROFILE_SCOPE_FILE" "$MONITOR_SITE" "$SSH_PEERS_PUBLIC_KEY" "$SSH_PEERS_TOKEN" "$SSH_PEERS_NODE_IP" \
     "$DNS_REFLECTION_GUARD_SCRIPT" "$DNS_REFLECTION_GUARD_SERVICE" \
     "$BITTORRENT_GUARD_SCRIPT" "$BITTORRENT_GUARD_SERVICE" \
     /usr/local/sbin/remnanode-bittorrent-guard.sh /etc/systemd/system/remnanode-bittorrent-guard.service \
@@ -2299,7 +2300,7 @@ remove_known_current_files_for_rollback() {
     "$SSH_PEERS_SCRIPT" "$SSH_PEERS_FILE" "$SSH_PEERS_SERVICE" "$SSH_PEERS_NETWORKS_SCRIPT" \
     "$SSH_PEERS_OUTBOUND_DROPIN" "$SSH_PEERS_SPAMHAUS_DROPIN" \
     "$SSH_PEERS_PULL_SCRIPT" "$SSH_PEERS_PULL_SERVICE" "$SSH_PEERS_PULL_TIMER" \
-    "$MONITOR_SITE" "$SSH_PEERS_PUBLIC_KEY" "$SSH_PEERS_TOKEN" "$SSH_PEERS_NODE_IP" \
+    "$PROFILE_SCOPE_FILE" "$MONITOR_SITE" "$SSH_PEERS_PUBLIC_KEY" "$SSH_PEERS_TOKEN" "$SSH_PEERS_NODE_IP" \
     "$DNS_REFLECTION_GUARD_SCRIPT" "$DNS_REFLECTION_GUARD_SERVICE" \
     "$BITTORRENT_GUARD_SCRIPT" "$BITTORRENT_GUARD_SERVICE" \
     /usr/local/sbin/remnanode-bittorrent-guard.sh /etc/systemd/system/remnanode-bittorrent-guard.service \
@@ -4697,19 +4698,21 @@ disable_unused_sctp() {
   [[ "$(modprobe -n -v sctp)" == *'/bin/false'* ]] || die "Не подтверждён запрет автозагрузки SCTP."
 }
 
+PULL_MODULE_SHA256="1560da9ecf094245c27cc98763026b987c118a4f45252618b8f2547bb447cacc"
+NETWORK_MODULE_SHA256="eb6a1f99642ce06de8a6a187e105377f64148ce491551062acb46a71ea0127d6"
 select_monitor_panel() {
-  local panel="" digest=""
+  local panel=""
   MONITOR_AUTO_PANEL=""
   [[ "$STANDARD_INSTALL" == 1 && ! -e /etc/monitor-ssh-peers/master-mode ]] || return 0
-  # Preserve earlier private receivers that already have a token and no site file.
   if [[ "$MONITOR_READY" != 1 && -s "$SSH_PEERS_TOKEN" && -e "$SSH_PEERS_PULL_SCRIPT" ]]; then
     grep -q '^def install_auto(panel):' "$SSH_PEERS_PULL_SCRIPT" || return 0
   fi
+  # Ambiguous sources and networks cannot select a discovery endpoint.
   for panel in $PANEL_IPS; do
-    digest="$(printf %s "$panel" | sha256sum | awk '{print $1}')"
-    if [[ "$digest" == '98e51c398ad68fe7e319947e8a5863875f4eb3aa134eda4f4bb5679b9aa8947a' ]]; then
+    [[ "$panel" =~ ^[0-9.]+$ ]] || continue
+    if [[ -n "$MONITOR_AUTO_PANEL" ]]; then MONITOR_AUTO_PANEL=""; return 0; fi
+    if python3 -I -c 'import ipaddress,sys; a=ipaddress.IPv4Address(sys.argv[1]); sys.exit(not a.is_global or a.is_multicast)' "$panel" 2>/dev/null; then
       MONITOR_AUTO_PANEL="$panel"
-      return 0
     fi
   done
 }
@@ -4728,11 +4731,11 @@ activate_monitor_sync() {
 
 install_ssh_peers_pull_module() {
   select_monitor_panel
-  install_verified_python_module monitor_peer_networks.py "$SSH_PEERS_NETWORKS_SCRIPT" 'eb6a1f99642ce06de8a6a187e105377f64148ce491551062acb46a71ea0127d6'
+  install_verified_python_module monitor_peer_networks.py "$SSH_PEERS_NETWORKS_SCRIPT" "$NETWORK_MODULE_SHA256"
   install_verified_python_module remnanode-ssh-peers "$SSH_PEERS_SCRIPT" 'df8ecdf40758914fe220f443f784fdce0fc4a2a1d9fc1c143a1d931ac0246fc7'
   # Never replace a provisioned agent with an unconfigured one.
   if [[ -n "$MONITOR_AUTO_PANEL" || "$MONITOR_READY" == 1 || ! -e "$SSH_PEERS_PULL_SCRIPT" ]]; then
-    install_verified_python_module remnanode-ssh-peers-pull "$SSH_PEERS_PULL_SCRIPT" 'c4b110a66c6afa7c86be996e0f9814a171e76cfe6d2d02e5f560a5dfc42bb0e1'
+    install_verified_python_module remnanode-ssh-peers-pull "$SSH_PEERS_PULL_SCRIPT" "$PULL_MODULE_SHA256"
   fi
   # Rebuild hooks/exemptions immediately after guard replacement. The current
   # signed generation may already be applied, so a timer tick alone is insufficient.
@@ -5000,7 +5003,7 @@ select_nginx_include_target() {
     END { print count + 0 }
   ' <<<"$dump")"
   (( conflicts == 0 )) || \
-    die "Другой Nginx vhost уже использует server_name $XHTTP_DOMAIN; удалите конфликт перед установкой xHTTP."
+    die "Другой Nginx vhost уже использует этот домен. Удалите конфликт перед установкой xHTTP."
 }
 
 prepare_public_web_parent() {
@@ -5276,7 +5279,7 @@ copy_tls_pair() {
   [[ -n "$cert_public" && "$cert_public" == "$key_public" ]] || die "TLS certificate и private key не образуют пару."
   if [[ -n "$XHTTP_DOMAIN" ]]; then
     certificate_matches_domain "$cert" "$XHTTP_DOMAIN" || \
-      die "TLS certificate не подходит домену $XHTTP_DOMAIN."
+      die "TLS certificate не подходит указанному домену."
   fi
 
   if [[ ! -r "$TLS_DIR/fullchain.pem" || ! -r "$TLS_DIR/privkey.pem" ]] || \
@@ -5456,7 +5459,7 @@ request_acme_certificate() {
       fi ;;
     *) hint="Проверьте ответ Certbot и ограничения выпуска перед повторным запуском." ;;
   esac
-  die "TLS для $XHTTP_DOMAIN не выпущен. $hint Журнал Certbot: $output. Для установки без новой сборки используйте install --resume-tls."
+  die "TLS для указанного домена не выпущен. $hint Журнал Certbot: $output. Для установки без новой сборки используйте install --resume-tls."
 }
 
 request_letsencrypt_certificate() {
@@ -5474,7 +5477,7 @@ request_dns_certificate() {
   request_acme_certificate dns01 180s "$@" --dns-cloudflare \
     --dns-cloudflare-credentials "$CERTBOT_DNS_CREDENTIALS" \
     --dns-cloudflare-propagation-seconds 60
-  log "Let's Encrypt: сертификат для $XHTTP_DOMAIN выпущен через DNS-01."
+  log "Let's Encrypt: сертификат для указанного домена выпущен через DNS-01."
 }
 
 obtain_or_copy_certificate() {
@@ -5513,7 +5516,7 @@ obtain_or_copy_certificate() {
   if [[ -d "/etc/letsencrypt/live/$XHTTP_DOMAIN" ]]; then
     renewal_args=(--force-renewal)
   fi
-  log "Получаю Let's Encrypt certificate для $XHTTP_DOMAIN"
+  log "Получаю Let's Encrypt certificate для указанного домена"
   certbot_args=(certonly -d "$XHTTP_DOMAIN" \
     --cert-name "$XHTTP_DOMAIN" --non-interactive --agree-tos \
     --key-type ecdsa --elliptic-curve secp256r1 \
@@ -5526,7 +5529,7 @@ obtain_or_copy_certificate() {
   fi
   le_dir="${CERTBOT_LINEAGE_DIR:-/etc/letsencrypt/live/$XHTTP_DOMAIN}"
   tls_pair_usable_for_domain "$le_dir/fullchain.pem" "$le_dir/privkey.pem" "$XHTTP_DOMAIN" || \
-    die "Certbot завершился, но не создал пригодный certificate для $XHTTP_DOMAIN."
+    die "Certbot завершился, но не создал пригодный certificate для указанного домена."
   copy_tls_pair "$le_dir/fullchain.pem" "$le_dir/privkey.pem"
   CERTBOT_MANAGED=1
   CERTBOT_LINEAGE_DIR="$le_dir"
@@ -6503,20 +6506,20 @@ configure_transport_watch() {
   # Only for a verified service pair. No shared Xray restart on a probe error.
   local side="" seconds=120 domain="" unit="tokervpn-leo-sweden-ss.service"
   local family="" ipaddr="" digest="" hash="" after=""
-  [[ -n "$PROFILE_SCOPE_EXPECTED" ]] || return 0
+  [[ -n "$PROFILE_SCOPE_EXPECTED" && -n "$WATCH_ENTRY" ]] || return 0
   while read -r _ _ family ipaddr _; do
     [[ "$family" == inet ]] || continue
     digest="$(printf %s "${ipaddr%/*}" | sha256sum | awk '{print $1}')"
     case "$digest" in
-      b191feb72db008055d5975b21cbd19fb0448f1a8dde82c38ffd19d123806688f)
+      "$WATCH_ENTRY")
         [[ -z "$side" ]] || return 0
         hash="$(printf %s "$XHTTP_DOMAIN" | sha256sum | awk '{print $1}')"
-        [[ "$hash" == 8a07bf2f6847f0583b1e9c8e5a12e9b4869bf932698cfaaa6afa6097ebf9318d ]] || return 0
+        [[ "$hash" == "$WATCH_DOMAIN" ]] || return 0
         side=entry
         domain="$XHTTP_DOMAIN"
         after="nginx.service docker.service"
         ;;
-      3d45d27f806948e9688d4c027ee0403afd15cb964fb35a2c1f11954c9a1b7ec9)
+      "$WATCH_EXIT")
         [[ -z "$side" ]] || return 0
         [[ -f /opt/tokervpn/leo-sweden-ss/config.json ]] || return 0
         systemctl is-enabled --quiet "$unit" || return 0
@@ -6531,11 +6534,11 @@ configure_transport_watch() {
     require_trusted_root_file "$TRANSPORT_SCRIPT"
     hash="$(sha256sum "$TRANSPORT_SCRIPT" | awk '{print $1}')"
     case "$hash" in
-      bd610cc1c0376c6e2e5617c201592bba48cfe4c5b2f88002b1e828b73c7408a6|93ee808a1f4ea7ab2c56b2a510eb0e4caf658ffe6884b59c5b3cc12f363ea858) ;;
+      bd610cc1c0376c6e2e5617c201592bba48cfe4c5b2f88002b1e828b73c7408a6|93ee808a1f4ea7ab2c56b2a510eb0e4caf658ffe6884b59c5b3cc12f363ea858|2813120a9392fb8ef29ef573599882864afb4b11f2f7b7439bffcdc7009d3f35) ;;
       *) warn "Сохранён существующий локальный контроль каскада."; return 0 ;;
     esac
   fi
-  install_verified_python_module remnanode-transport-watch "$TRANSPORT_SCRIPT" '93ee808a1f4ea7ab2c56b2a510eb0e4caf658ffe6884b59c5b3cc12f363ea858'
+  install_verified_python_module remnanode-transport-watch "$TRANSPORT_SCRIPT" '2813120a9392fb8ef29ef573599882864afb4b11f2f7b7439bffcdc7009d3f35'
   if [[ "$side" == exit && ! -e "$TRANSPORT_LIMIT" && ! -L "$TRANSPORT_LIMIT" ]]; then
     install -d -m 0755 "$(dirname "$TRANSPORT_LIMIT")"
     printf '[Service]\nMemoryHigh=3000M\nEnvironment=GOMEMLIMIT=2200MiB\n' >"$TRANSPORT_LIMIT"
@@ -6893,10 +6896,8 @@ verify_core_revocation_guard_runtime() {
   log "Runtime Hysteria guard: $CORE_REVOCATION_MODE; checksum подтверждён."
 }
 
-# Only the machine that owns the designated IPv4 should fetch or build this
-# overlay. Never infer ownership from DNS, PANEL_IP or a proxy's public IP.
-PROFILE_SCOPE_ADDRESS_SHA256="42e1b74a3f4074815507054cb782355af83c25f9b57923405915d08ea9a4e302"
-PROFILE_SCOPE_MODULE_SHA256="8a21e668b21994eae3378d34099d5396476b422dda620d642a247c1de21217fb"
+# Templates are public. Runtime bindings are private to the monitor and this node.
+PROFILE_SCOPE_MODULE_SHA256="300425cade8df24d3fb6c8453df729edf5e034587d233b4a98c39a3ebee3b45f"
 PROFILE_SCOPE_BASE_SHA256="872939c73c2d09540e795bb320c18d1b30d7bf808da6262beaa6065cc714cee8"
 PROFILE_SCOPE_PATCHED_SHA256="c6e630044890829ad43323bf6db8ace5c08efb6d62ddbe0f1cc2c0135aea2bce"
 
@@ -6905,75 +6906,102 @@ PROFILE_SCOPE_PIN=""
 PROFILE_SCOPE_EXPECTED=""
 PEER_UPDATE_SHA256="3bd40ed42eadcb3c8949cd75b9bf546641dca8b2d611209805ace5feb8f5fc6d"
 
-# Keep the previously verified comparison on the remaining offline system.
-# Exclude it from both the resource update and live routing changes.
-COMPARISON_ONLY_ADDRESS="3b47d263352ee5504e1e6fd46308acc893bb4aacdde67df1ff3f60948a584135"
-COMPARISON_ONLY_PIN="e71f3ddc1e7fcd8c81b73a1e970cadc1d2ad33a03e87eb2077ffaba67e34a58e"
-COMPARISON_ONLY_SHA256="4a835ea0978f104a64311ebfb457e1ce76499dc2daa21c6b301824f846cc9d81"
+PROFILE_BINDING=""
+PROFILE_MODE=""
+WATCH_ENTRY=""
+WATCH_EXIT=""
+WATCH_DOMAIN=""
 
-# Each approved installation has independent pins for the local address,
-# panel UUID + sorted listener tags and final module bytes. No wildcard.
-profile_scope_bindings() {
-  cat <<'BINDINGS'
-028c52a0d0c58cf372173579367f1e45701cab4857f712dba453c78bd2596438 eef37ecf4e04dd98db32a66cd22cba2245ea6823990d2d235fc85bc64381fda3 c81dac5bed6cae6253a93a75874a9fa8ef74d8f8ea9f70630301831173ced40a
-0593610fe373f02c3aba5a99887f6b7917cc91cd2e95e8b219f4277cf2ac72fe e4af28c0c5f594aadd55ee84da43995ca05bfa114dd03f93ae927f59bce4a11d b448ae64b2f59fcc33c761777f07e07ad63ba62ffafda731d80fa070cbd03522
-3159bb29f00c19f375173fa353ad99e97496a2b3b71075fc14b0a1673f077cb4 38d47ff83c3a1c2e1354384cc3596992dae4d51f38478cee0ea84990d7638db3 707c37301287d0c0fbf98e94efcf4dd829ee2c0174c33321f16524e842507a58
-334accfb51506d46407ca7534c1a9c0f04d0053a8327bac1d2b71c6b0c6c66ea fc8080cc1eefd64534a0444e27bc15fc8f5c506c9341c95986b844c799ef0b7e be8012365ced1eeabd60c09ceeb939a449af4b8d8c16dca576fafd846ff2a597
-3a3f1ce18533a98cd3e17f21ecfc6d8e727dd1c20fead908b74905b529649361 22609e7595bfc927a770efe7aea4ff34fadf47fbb1bb4d63723c5b9dbd690984 b518d632c8373c80b0274dcd7b8cd33bfa1317f0869b8f5a4dcf8b6ae077ac3c
-3d45d27f806948e9688d4c027ee0403afd15cb964fb35a2c1f11954c9a1b7ec9 982efc0000cdb56c1f1c5c3f3d3682decb654a0f964f8b51159c399731c73d06 c5e158b3048c31c6822d795d295f0b2518c27cbe8b1b77efbf2fe03d7abcb8f4
-4f18435c06e49279d9152d54ca4f40e0f724abc81a7a635fb61957e397d914f4 edd5d4402bf63884bfc4b2ae6b402ef70f5dff8b372ce906b94a19f14d2c64b4 d19207bc208cd99d448dcd64aa7e047b39398dc9c60579018141650ff2d0df05
-5d5aac1658513ecff2322af16e6186007038d4ed2392434c1b78266eafe73900 ba8264bcdef68fc3c3c62d7379da3f370bb381fba335cc868c7009a1a0ad78f7 f5854251d321315486de1ac714c88874013cec7abae714ba2512d19e6e73b188
-5e410e8de4299c37f5039bbfb9cdc0aa0f68c4ce6da3b7c998431c759a798965 14a6a1ac15cc0a026f78fd310155f8892e1bfaa04da5e9f57215611bf6a512cb 3415869664ad00d30c2778ca5a39712678b66fddb8842810503b433d8f8018e9
-759f670b6a7c62945c1c97a7856fdf3d025a5f7d37f35a2dc7d6fd7b07d33403 045b099a117db53a12da6636b3f1db54903fb060ac9759e78d402cb8a9604217 87edc2c5d2e2dbd19861f8122bfe603468968520762978b031a4c8571989ec86
-7837cbc6724cb69c96a858518757f37b7ed24c3e35f729568129c1f16146c807 ed73a6b5a3505f09b80c7d3960fcda7ca0afc8772df7b1777d76674df43ee467 12cae1373383df8514431b5e054db08c9faf28f1fb837811f5a7553b712099da
-88aab5e8900ac55aba34f85c4b1d03133cb57f19307404b2b6011f6ab8688ffe 83c8447ad899a6f329944e1a88a529ed28ccaadcb3823025390f9eb89d2b4468 1401f75d2085df6b799f7a73c0ef9a10b40d5d1fe95fcf381277170ce2c1faee
-8beb80f05ba12948f056f9794f3921a8b3cac1e468ca6d62c7fd5d29fc410012 c42c36f63d97c3a077aeb9b25a5e9bb7653047ff89800fad6be7bb2d95214327 4b1a6ec37f5ed4e352838506833ca6c863dc900457546f01fa595bbff4d07682
-b191feb72db008055d5975b21cbd19fb0448f1a8dde82c38ffd19d123806688f 4a6ec338a8021b3b4a17b35b41719d12e92b862c64924013a1821ba1beb16105 e5a3a76da2fa25a7aee321788da9f30a36d31aac4734c79aa8e7013ae975ca66
-e79ce42fc35d2bfee372b96c09375dbca48099fb6efc47e9bc72d905883794bc d7f7d016a38dea50c2143498d5658bf954a052bf4731dd1f87ee28c5558b33ed 26eb68f0b8d4d0544581ed1d1a975de243e2812e86dfe873fe0d4c538437e9b9
-f93282b2438ea530a91f04eb30ca1273b8ffcfe8b689922e7b2bb9433f49a385 4aafd3082c42719d112180d4b7b9879980dd601a9ac6e8a7a29bb89677756843 da56530f290a0361101c0fbd4ca088f5f00de86aff81b9df2873f22a3fbbb42f
-fc23e79882f601ac52f3a28afbbbc8c9b301b0b38287cb613e2fc6bf2b6b1d8b 16e6c71c5931f13da1f22ec08bb8989aa718872369e9aaa40617092c5d38d4ae 5d066fce8161e02f0a33e689339c143934601c304b97ae7f0ca72613f7f5e11b
-BINDINGS
+fetch_private_binding() (
+  local tmp
+  tmp="$(mktemp -d)" || exit 1
+  trap 'rm -rf -- "$tmp"' EXIT
+  chmod 0700 "$tmp" || exit 1
+  fetch_verified_module monitor_peer_networks.py "$tmp/monitor_peer_networks.py" "$NETWORK_MODULE_SHA256" || exit 1
+  fetch_verified_module remnanode-ssh-peers-pull "$tmp/pull" "$PULL_MODULE_SHA256" || exit 1
+  printf '%s' "$SECRET_VALUE" | timeout 100 python3 -IB -c '
+import runpy, sys
+sys.path.insert(0,sys.argv.pop(1))
+runpy.run_path(sys.path[0]+"/pull",run_name="__main__")
+' "$tmp" scope "$MONITOR_AUTO_PANEL"
+)
+
+load_private_binding() {
+  local data="" cached="" tmp=""
+  PROFILE_BINDING=""
+  if [[ -e "$PROFILE_SCOPE_FILE" || -L "$PROFILE_SCOPE_FILE" ]]; then
+    require_trusted_root_file "$PROFILE_SCOPE_FILE"
+    [[ "$(stat -c %a "$PROFILE_SCOPE_FILE")" == 600 && "$(stat -c %s "$PROFILE_SCOPE_FILE")" -le 512 ]] ||
+      die "Неверные права или размер локальной привязки."
+    cached="$(cat "$PROFILE_SCOPE_FILE")"
+  fi
+  select_monitor_panel
+  if [[ -n "$MONITOR_AUTO_PANEL" ]]; then
+    if ! data="$(fetch_private_binding 2>/dev/null)"; then
+      warn "Не удалось получить индивидуальную настройку. Проверяю локальную копию."
+      data="$cached"
+    fi
+  else
+    data="$cached"
+  fi
+  if [[ "$data" == native ]]; then
+    if [[ -n "$cached" ]] || { [[ -f "$COMPOSE_FILE" ]] && grep -Fq 'remnanode-profile-scope:' "$COMPOSE_FILE"; }; then
+      die "Мониторинг не подтвердил действующую привязку. Проверьте регистрацию ноды."
+    fi
+    return 0
+  fi
+  if [[ -z "$data" ]]; then
+    if [[ -f "$COMPOSE_FILE" ]] && grep -Fq 'remnanode-profile-scope:' "$COMPOSE_FILE"; then
+      die "Нет подтверждённой привязки для установленного модуля. Повторите после восстановления мониторинга."
+    fi
+    return 0
+  fi
+  PROFILE_BINDING="$data"
+  if ! profile_scope_target; then
+    PROFILE_BINDING=""
+    die "Привязка не соответствует локальной ноде."
+  fi
+  if [[ "$data" != "$cached" ]]; then
+    local parent
+    parent="$(dirname "$PROFILE_SCOPE_FILE")"
+    [[ -d "$parent" ]] || install -d -m 0755 "$parent"
+    [[ ! -L "$parent" && "$(stat -c %u "$parent")" == 0 ]] && (( (8#$(stat -c %a "$parent") & 0022) == 0 )) ||
+      die "Небезопасный каталог для индивидуальной настройки."
+    tmp="$(mktemp "$PROFILE_SCOPE_FILE.XXXXXX")"
+    chmod 0600 "$tmp"
+    printf '%s\n' "$data" >"$tmp"
+    mv -fT "$tmp" "$PROFILE_SCOPE_FILE"
+  fi
 }
 
 profile_scope_target() {
-  local addresses="" family="" address="" digest="" host="" pin="" expected=""
-  PROFILE_SCOPE_PIN=""
-  PROFILE_SCOPE_EXPECTED=""
-  addresses="$(ip -o -4 addr show scope global)" || {
-    warn "Не удалось определить локальные IPv4. Сохраняю штатное сравнение профиля."
-    return 1
-  }
+  local addresses="" family="" address="" digest="" host="" pin="" expected="" mode=""
+  local entry="" peer="" domain="" hash='[0-9a-f]{64}'
+  PROFILE_MODE="" PROFILE_SCOPE_PIN="" PROFILE_SCOPE_EXPECTED=""
+  WATCH_ENTRY="" WATCH_EXIT="" WATCH_DOMAIN=""
+  [[ "$PROFILE_BINDING" =~ ^$hash\ (single|multi|compare)\ $hash\ $hash(\ $hash\ $hash\ $hash)?$ ]] || return 1
+  read -r host mode pin expected entry peer domain <<<"$PROFILE_BINDING" || return 1
+  [[ -z "$entry" || ( "$entry" != "$peer" && ( "$host" == "$entry" || "$host" == "$peer" ) ) ]] || return 1
+  addresses="$(ip -o -4 addr show scope global)" || return 1
   while read -r _ _ family address _; do
     [[ "$family" == inet && -n "$address" ]] || continue
     digest="$(printf '%s' "${address%/*}" | sha256sum | awk '{print $1}')"
-    if [[ "$digest" == "$PROFILE_SCOPE_ADDRESS_SHA256" ]]; then
-      PROFILE_SCOPE_EXPECTED="$PROFILE_SCOPE_MODULE_SHA256"
-      return 0
-    fi
-    if [[ "$digest" == "$COMPARISON_ONLY_ADDRESS" ]]; then
-      PROFILE_SCOPE_PIN="$COMPARISON_ONLY_PIN"
-      PROFILE_SCOPE_EXPECTED="$COMPARISON_ONLY_SHA256"
-      return 0
-    fi
-    while read -r host pin expected; do
-      [[ "$digest" == "$host" ]] || continue
-      [[ "$pin" =~ ^[0-9a-f]{64}$ && "$expected" =~ ^[0-9a-f]{64}$ ]] ||
-        die "Ошибка привязки локального профиля."
-      PROFILE_SCOPE_PIN="$pin"
-      PROFILE_SCOPE_EXPECTED="$expected"
-      return 0
-    done < <(profile_scope_bindings)
+    [[ "$digest" == "$host" ]] || continue
+    PROFILE_MODE="$mode" PROFILE_SCOPE_PIN="$pin" PROFILE_SCOPE_EXPECTED="$expected"
+    WATCH_ENTRY="$entry" WATCH_EXIT="$peer" WATCH_DOMAIN="$domain"
+    return 0
   done <<<"$addresses"
   return 1
 }
 
 write_profile_scope_module() {
   local dest="$1" template="$STAGE_DIR/profile-template.cjs"
-  if [[ -z "$PROFILE_SCOPE_PIN" ]]; then
-    fetch_verified_module tokervpn-profile-scope.cjs "$dest" "$PROFILE_SCOPE_MODULE_SHA256"
+  if [[ "$PROFILE_MODE" == single ]]; then
+    fetch_verified_module tokervpn-profile-scope.cjs "$template" "$PROFILE_SCOPE_MODULE_SHA256"
+    sed "s/__NODE_PIN__/$PROFILE_SCOPE_PIN/" "$template" >"$dest"
   else
     fetch_verified_module tokervpn-profile-multi.cjs "$template" "$PROFILE_SCOPE_MULTI_SHA256"
-    if [[ "$PROFILE_SCOPE_PIN" == "$COMPARISON_ONLY_PIN" ]]; then
+    if [[ "$PROFILE_MODE" == compare ]]; then
       sed -e "s/__NODE_PIN__/$PROFILE_SCOPE_PIN/" -e '/^module\.exports={capture,unchanged};$/q' "$template" >"$dest"
       printf '%s\n' 'module.exports.updatePeers = () => false;' >>"$dest"
     else
@@ -7101,7 +7129,7 @@ render_node_files() {
     if tokervpn_ip_checks_enabled; then
       printf 'NODE_OPTIONS=--require=%s\n' "$IP_CHECKS_CONTAINER_FILE"
     fi
-    if [[ "$PROFILE_SCOPE_PIN" != "$COMPARISON_ONLY_PIN" ]] &&
+    if [[ "$PROFILE_MODE" != compare ]] &&
        { bool_true "$STANDARD_INSTALL" || [[ -n "$PROFILE_SCOPE_EXPECTED" || -n "${SAVED_AUTO_GO_LIMIT:-}" ]] ||
          grep -q '^GOMEMLIMIT=' "$ENV_FILE" 2>/dev/null; }; then
       go_limit="$(node_memory_target)"
@@ -8004,6 +8032,9 @@ run_install() {
   touch "$BACKUP_DIR/transport-backup" "$BACKUP_DIR/profile-health-backup"
   install_base_packages
   read_monitor_site
+  validate_panel_ips_strict
+  validate_secret_payload
+  load_private_binding
   configure_ssh_protection
   disable_unused_sctp
   install_port_guard
@@ -8012,12 +8043,10 @@ run_install() {
   DEFER_DOCKER_START=0
   # The verified Hysteria patch is compiled before node files are rendered.
   # Low-memory VPSes therefore need their requested swap before this step.
-  if bool_true "$AUTO_SWAP" && profile_scope_target && [[ "$PROFILE_SCOPE_PIN" != "$COMPARISON_ONLY_PIN" ]]; then
+  if bool_true "$AUTO_SWAP" && profile_scope_target && [[ "$PROFILE_MODE" != compare ]]; then
     node_reserve install "$BACKUP_DIR"
   fi
   configure_small_swap
-  validate_panel_ips_strict
-  validate_secret_payload
   if (( ! RESUME_TLS )); then
     select_and_pull_image
   fi

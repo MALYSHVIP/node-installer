@@ -32,7 +32,7 @@ const profile = {
 // Only the test copy accepts this synthetic identity. No runtime override.
 const pin = createHash('sha256').update(JSON.stringify(['test-node','local','hysteria',443])).digest('hex');
 const copy = {exports: {}};
-runInNewContext(source.replace(/const target = '[a-f0-9]{64}';/, "const target = '"+pin+"';"),
+runInNewContext(source.replace('__NODE_PIN__',pin),
   {module: copy, require});
 const scope = copy.exports;
 const active = scope.capture(profile);

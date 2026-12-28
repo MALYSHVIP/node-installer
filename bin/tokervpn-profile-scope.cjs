@@ -3,7 +3,7 @@
 // The stock account comparison still runs after the base configuration comparison.
 const { createHash } = require('node:crypto');
 // Pin the panel node and its sole listener independently of the local IPv4 check.
-const target = '448bd9c2c5fb4965863c7b028e5f6c277ac138fab4d6214b9638ee8b536c89f1';
+const target = '__NODE_PIN__';
 const keys = new Set(['log', 'dns', 'inbounds', 'outbounds', 'routing', 'policy']);
 const literal = s => typeof s === 'string' && /^[A-Za-z0-9._-]+$/.test(s);
 function capture(request) {
