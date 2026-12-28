@@ -54,7 +54,7 @@ class EnrollmentTests(unittest.TestCase):
         status, challenge = self.request(scope=scope)
         self.assertEqual(status, 200)
         purpose = 'node-scope-v1' if scope else 'node-enroll-v1'
-        signed = '{purpose}\n{ip}\n{time}\n{nonce}\n{challenge}'.format(purpose=purpose, **challenge).encode()
+        signed = '{purpose}\n{ip}\n{time}\n{nonce}\n{challenge}'.format(**dict(challenge, purpose=purpose)).encode()
         proof = run('openssl', 'dgst', '-sha256', '-sign', str(self.root / 'node.key'), data=signed)
         return {**challenge, 'certificate': self.cert, 'proof': base64.b64encode(proof).decode()}
 
@@ -100,6 +100,21 @@ class EnrollmentTests(unittest.TestCase):
         self.assertEqual(receiver(secret, scope_only=True), ' '.join([identity, *row]))
         self.assertFalse((self.root/'unused-token').exists())
         self.assertFalse((self.root/'unused-ip').exists())
+
+    def test_legacy_monitor_receives_no_scope_proof(self):
+        sys.path.insert(0, str(REPO/'bin'))
+        try:
+            receiver = runpy.run_path(str(REPO/'bin/remnanode-ssh-peers-pull'))['enroll']
+        finally:
+            sys.path.pop(0)
+        calls = []
+        def legacy(*args):
+            calls.append(args)
+            return json.dumps(self.request()[1]).encode()
+        receiver.__globals__.update(https=legacy)
+        synthetic = base64.b64encode(json.dumps({'nodeCertPem': 'fixture', 'nodeKeyPem': 'fixture'}).encode())
+        self.assertEqual(receiver(synthetic, scope_only=True), 'legacy')
+        self.assertEqual(len(calls), 1)
 
     def test_valid_proof(self):
         status, value = self.request('POST', self.payload())

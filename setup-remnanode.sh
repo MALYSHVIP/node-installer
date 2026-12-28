@@ -4698,7 +4698,7 @@ disable_unused_sctp() {
   [[ "$(modprobe -n -v sctp)" == *'/bin/false'* ]] || die "Не подтверждён запрет автозагрузки SCTP."
 }
 
-PULL_MODULE_SHA256="1560da9ecf094245c27cc98763026b987c118a4f45252618b8f2547bb447cacc"
+PULL_MODULE_SHA256="49e86d1ae4aa24df2969018e52e85a5bdb5919a065aa96253c8931d22505a2ea"
 NETWORK_MODULE_SHA256="eb6a1f99642ce06de8a6a187e105377f64148ce491551062acb46a71ea0127d6"
 select_monitor_panel() {
   local panel=""
@@ -6926,6 +6926,46 @@ runpy.run_path(sys.path[0]+"/pull",run_name="__main__")
 ' "$tmp" scope "$MONITOR_AUTO_PANEL"
 )
 
+# Migrate only a byte-verified, already installed module. Never execute it.
+recover_installed_binding() (
+  local tmp
+  tmp="$(mktemp -d)" || exit 1
+  trap 'rm -rf -- "$tmp"' EXIT
+  chmod 0700 "$tmp" || exit 1
+  require_trusted_root_file "$SSH_PEERS_NODE_IP"
+  timeout 12 docker cp remnanode:/opt/app/dist/tokervpn-profile-scope.cjs "$tmp/installed" || exit 1
+  python3 -I - "$tmp/installed" "$SSH_PEERS_NODE_IP" "$TRANSPORT_SCRIPT" \
+    "$PROFILE_SCOPE_MODULE_SHA256" "$PROFILE_SCOPE_MULTI_SHA256" \
+    "778645b91e4b9d8641fb956b300aca840604d80f22b6567585d75e454d35d9ec" "93ee808a1f4ea7ab2c56b2a510eb0e4caf658ffe6884b59c5b3cc12f363ea858" <<'PY'
+import ast, hashlib, ipaddress, re, stat, sys
+from pathlib import Path
+module, identity, watch = map(Path, sys.argv[1:4])
+def safe_bytes(path):
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid or st.st_mode & 0o022 or st.st_size > 65536:
+        raise ValueError('unsafe migration source')
+    return path.read_bytes()
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+addr = ipaddress.IPv4Address(safe_bytes(identity).decode('ascii').strip())
+if not addr.is_global or addr.is_multicast:
+    raise ValueError('invalid binding address')
+data = safe_bytes(module)
+pin, = re.findall(rb"(?m)^const (?:target = |pin=)'([0-9a-f]{64})';$", data)
+template = data.replace(pin, b'__NODE_PIN__', 1)
+mode = dict(zip(sys.argv[4:7], ['single', 'multi', 'compare']))[digest(template)]
+result = [digest(str(addr).encode()), mode, pin.decode(), digest(data)]
+if watch.exists() or watch.is_symlink():
+    code = safe_bytes(watch)
+    if digest(code) == sys.argv[7]:
+        values = ast.literal_eval(re.search(rb'(?m)^ENTRY_HASH,EXIT_HASH,DOMAIN_HASH=(.+)$', code)[1].decode())
+        if len(values) != 3 or result[0] not in values[:2]:
+            raise ValueError('invalid transport binding')
+        result.extend(values)
+print(' '.join(result))
+PY
+)
+
 load_private_binding() {
   local data="" cached="" tmp=""
   PROFILE_BINDING=""
@@ -6944,6 +6984,7 @@ load_private_binding() {
   else
     data="$cached"
   fi
+  if [[ "$data" == legacy ]]; then data="$cached"; fi
   if [[ "$data" == native ]]; then
     if [[ -n "$cached" ]] || { [[ -f "$COMPOSE_FILE" ]] && grep -Fq 'remnanode-profile-scope:' "$COMPOSE_FILE"; }; then
       die "Мониторинг не подтвердил действующую привязку. Проверьте регистрацию ноды."
@@ -6952,9 +6993,12 @@ load_private_binding() {
   fi
   if [[ -z "$data" ]]; then
     if [[ -f "$COMPOSE_FILE" ]] && grep -Fq 'remnanode-profile-scope:' "$COMPOSE_FILE"; then
-      die "Нет подтверждённой привязки для установленного модуля. Повторите после восстановления мониторинга."
+      if ! data="$(recover_installed_binding 2>/dev/null)" || [[ -z "$data" ]]; then
+        die "Локальный модуль не удалось проверить. Установленная конфигурация сохранена."
+      fi
+    else
+      return 0
     fi
-    return 0
   fi
   PROFILE_BINDING="$data"
   if ! profile_scope_target; then
@@ -8034,11 +8078,11 @@ run_install() {
   read_monitor_site
   validate_panel_ips_strict
   validate_secret_payload
-  load_private_binding
   configure_ssh_protection
   disable_unused_sctp
   install_port_guard
   ensure_docker
+  load_private_binding
   if (( RESUME_TLS && DEFER_DOCKER_START )); then select_tls_resume_image; fi
   DEFER_DOCKER_START=0
   # The verified Hysteria patch is compiled before node files are rendered.

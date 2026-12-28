@@ -349,6 +349,9 @@ def enroll(raw=None, *, scope_only=False):
         raise ValueError('invalid node identity')
     headers = ('-H', 'X-Node-Scope: 1') if scope_only else ()
     challenge = json.loads(https(*headers, ENROLL_URL))
+    if scope_only and challenge.get('purpose') != 'node-scope-v1':
+        # Legacy endpoint. Do not send proof, enroll or change credentials.
+        return 'legacy'
     ip = str(ipaddress.IPv4Address(challenge['ip']))
     if not ipaddress.ip_address(ip).is_global:
         raise ValueError('invalid enrollment IP')

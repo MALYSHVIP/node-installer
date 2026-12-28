@@ -100,6 +100,7 @@ profile_scope_target
   load_private_binding 2>/dev/null
   [[ -z "$PROFILE_BINDING" ]]
   printf 'image: remnanode-profile-scope:fixture\n' >"$COMPOSE_FILE"
+  recover_installed_binding() { return 1; }
   if (load_private_binding) 2>/dev/null; then exit 97; fi
   printf '%s\n' "$single_binding" >"$PROFILE_SCOPE_FILE"
   chmod 600 "$PROFILE_SCOPE_FILE"
@@ -107,11 +108,31 @@ profile_scope_target
   stat() { if [[ "$2" == %a ]]; then echo 600; else echo 210; fi; }
   load_private_binding 2>/dev/null
   [[ "$PROFILE_MODE" == single && "$PROFILE_BINDING" == "$single_binding" ]]
+  fetch_private_binding() { echo legacy; }
+  load_private_binding
+  [[ "$PROFILE_MODE" == single && "$PROFILE_BINDING" == "$single_binding" ]]
   fetch_private_binding() { printf '%s\n' "$multi_binding"; }
   if (load_private_binding) 2>/dev/null; then exit 98; fi
   [[ "$(cat "$PROFILE_SCOPE_FILE")" == "$single_binding" ]]
   rm -f "$PROFILE_SCOPE_FILE" "$COMPOSE_FILE"
 )
+if (( EUID == 0 )); then
+  (
+    SSH_PEERS_NODE_IP="$STAGE_DIR/node-ip"
+    TRANSPORT_SCRIPT="$STAGE_DIR/no-watch"
+    printf '1.1.1.1\n' >"$SSH_PEERS_NODE_IP"
+    docker() { [[ "$1" == cp ]] && cp "$STAGE_DIR/bound.cjs" "$3"; }
+    for PROFILE_BINDING in "$single_binding" "$multi_binding"; do
+      if [[ "$PROFILE_BINDING" == "$single_binding" ]]; then test_address=192.0.2.11; else test_address=192.0.2.15; fi
+      profile_scope_target
+      write_profile_scope_module "$STAGE_DIR/bound.cjs"
+      [[ "$(recover_installed_binding)" == "$(digest 1.1.1.1) $PROFILE_MODE $PROFILE_SCOPE_PIN $PROFILE_SCOPE_EXPECTED" ]]
+    done
+    printf '//tampered\n' >>"$STAGE_DIR/bound.cjs"
+    if recover_installed_binding >/dev/null 2>&1; then exit 99; fi
+    rm -f "$SSH_PEERS_NODE_IP"
+  )
+fi
 echo "PASS profile scope selection, module pin and incompatible bundle refusal"
 
 # Optional integration on the disposable amd64 CI runner only.

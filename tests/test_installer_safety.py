@@ -141,7 +141,8 @@ timeout() {
 verify_acme_http_path() { return 90; }
 request_letsencrypt_certificate certonly --webroot
 """, ok=False)
-        self.assertIn('TLS для node.example.com не выпущен', result.stderr)
+        self.assertIn('TLS для указанного домена не выпущен', result.stderr)
+        self.assertNotIn('node.example.com', result.stderr)
         self.assertEqual((self.root / 'attempts').read_text(), 'attempt\n')
 
     def test_acme_timeout_then_missing_authorization_then_success(self):

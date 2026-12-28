@@ -18,8 +18,10 @@ function enrollmentReply(array $server, string $raw, array $tokens, array $peers
     if ($method === 'GET') {
         $stamp = (string) time();
         $nonce = bin2hex(random_bytes(32));
-        return [200, ['ip' => $ip, 'time' => $stamp, 'nonce' => $nonce,
-            'challenge' => hash_hmac('sha256', $message($stamp, $nonce), $key)]];
+        $challenge = ['ip' => $ip, 'time' => $stamp, 'nonce' => $nonce,
+            'challenge' => hash_hmac('sha256', $message($stamp, $nonce), $key)];
+        if ($scope) $challenge['purpose'] = $purpose;
+        return [200, $challenge];
     }
     if ($method !== 'POST') return $deny(405);
     if (strlen($raw) < 1 || strlen($raw) > 16384) return $deny(413);
