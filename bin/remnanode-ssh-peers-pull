@@ -337,7 +337,7 @@ def sync_locked():
     cache_manifest(raw)
 
 
-def enroll(raw=None):
+def enroll(raw=None, *, scope_only=False):
     # SECRET_KEY is read from stdin, never from argv or sent to monitoring.
     if raw is None:
         raw = sys.stdin.buffer.read(131073).strip()
@@ -347,7 +347,11 @@ def enroll(raw=None):
     cert, key = payload['nodeCertPem'], payload['nodeKeyPem']
     if not isinstance(cert, str) or not isinstance(key, str):
         raise ValueError('invalid node identity')
-    challenge = json.loads(https(ENROLL_URL))
+    headers = ('-H', 'X-Node-Scope: 1') if scope_only else ()
+    challenge = json.loads(https(*headers, ENROLL_URL))
+    if scope_only and challenge.get('purpose') != 'node-scope-v1':
+        # Legacy endpoint. Do not send proof, enroll or change credentials.
+        return 'legacy'
     ip = str(ipaddress.IPv4Address(challenge['ip']))
     if not ipaddress.ip_address(ip).is_global:
         raise ValueError('invalid enrollment IP')
@@ -357,7 +361,8 @@ def enroll(raw=None):
             any(not isinstance(v, str) or len(v) != 64 or
                 any(c not in '0123456789abcdef' for c in v) for v in (nonce, auth))):
         raise ValueError('invalid enrollment challenge')
-    signed = f'node-enroll-v1\n{ip}\n{stamp}\n{nonce}\n{auth}'.encode()
+    purpose = 'node-scope-v1' if scope_only else 'node-enroll-v1'
+    signed = f'{purpose}\n{ip}\n{stamp}\n{nonce}\n{auth}'.encode()
     with tempfile.TemporaryDirectory(prefix='node-enroll-') as directory:
         key_path = Path(directory) / 'key.pem'
         atomic_write(key_path, key.encode())
@@ -366,8 +371,10 @@ def enroll(raw=None):
     body = json.dumps({**challenge, 'certificate': cert,
                        'proof': base64.b64encode(proof).decode()},
                       sort_keys=True, separators=(',', ':')).encode()
-    result = json.loads(https('-H', 'Content-Type: application/json',
+    result = json.loads(https(*headers, '-H', 'Content-Type: application/json',
                              '--data-binary', '@-', ENROLL_URL, input_bytes=body))
+    if scope_only:
+        return parse_scope(result, ip)
     token = result.get('token', '')
     if (result.get('ip') != ip or
             result.get('signing_public_key_sha256') != PUBLIC_KEY_SHA256 or
@@ -392,18 +399,33 @@ def enroll(raw=None):
             else:
                 atomic_write(path, value)
         raise
-    print('ENROLLED ip=' + ip)
+    print('ENROLLED')
 
 
 # Unauthenticated delivery of *public data only*. Require an exact, pinned file
 # before contacting its HTTPS origin or using any local identity.
 SITE_SHA256 = '0f3edd48c917840fedcead9cc1d47c288e6fb304a3d64e66c783445536e43163'
-PANEL_SHA256 = '98e51c398ad68fe7e319947e8a5863875f4eb3aa134eda4f4bb5679b9aa8947a'
+
+
+def parse_scope(result, ip):
+    if (not isinstance(result, dict) or set(result) != {'ip', 'scope'}
+            or result['ip'] != ip):
+        raise ValueError('invalid scope response')
+    row = result['scope']
+    if row == []:
+        return 'native'
+    if (not isinstance(row, list) or len(row) not in (3, 6)
+            or row[0] not in ('single', 'multi', 'compare')
+            or any(not isinstance(x, str) or not re.fullmatch('[a-f0-9]{64}', x)
+                   for x in row[1:])):
+        raise ValueError('invalid scope policy')
+    return ' '.join([hashlib.sha256(ip.encode()).hexdigest(), *row])
 
 
 def check_panel(panel):
-    if (MASTER_MODE.exists() or str(ipaddress.IPv4Address(panel)) != panel or
-            hashlib.sha256(panel.encode()).hexdigest() != PANEL_SHA256):
+    # The operator supplies the address. It is not a trust anchor.
+    if (MASTER_MODE.exists() or str(ipaddress.IPv4Address(panel)) != panel
+            or not ipaddress.IPv4Address(panel).is_global or ipaddress.IPv4Address(panel).is_multicast):
         raise ValueError('automatic discovery unavailable for this panel')
 
 
@@ -519,6 +541,10 @@ def activate():
 def main():
     if os.geteuid():
         raise PermissionError('root required')
+    if len(sys.argv) == 3 and sys.argv[1] == 'scope':
+        discover(sys.argv[2])
+        print(enroll(scope_only=True))
+        return
     if len(sys.argv) == 3 and sys.argv[1] in ('install-auto', 'maintain'):
         action = install_auto if sys.argv[1] == 'install-auto' else maintain
         action(sys.argv[2])

@@ -95,6 +95,18 @@ YES=1
 run_install
 """)
 
+    def test_plan_hides_runtime_values(self):
+        self.shell("""
+PANEL_IPS=192.0.2.10
+XHTTP_DOMAIN=node.example.com
+MASKED_BBR_DOMAIN=second.example.org
+ENABLE_MASKED_BBR=1
+ENABLE_XHTTP=1
+SECRET_VALUE=fixture-only
+print_plan >"$T/plan"
+! grep -Eq '192[.]0[.]2[.]10|node[.]example|second[.]example|fixture-only' "$T/plan" || exit 99
+""")
+
     def test_syntax(self):
         subprocess.run([BASH, "-n", str(SCRIPT)], check=True)
 
@@ -129,7 +141,8 @@ timeout() {
 verify_acme_http_path() { return 90; }
 request_letsencrypt_certificate certonly --webroot
 """, ok=False)
-        self.assertIn('TLS для node.example.com не выпущен', result.stderr)
+        self.assertIn('TLS для указанного домена не выпущен', result.stderr)
+        self.assertNotIn('node.example.com', result.stderr)
         self.assertEqual((self.root / 'attempts').read_text(), 'attempt\n')
 
     def test_acme_timeout_then_missing_authorization_then_success(self):

@@ -12,7 +12,11 @@ ip() {
   printf '2: eth0 inet 192.0.2.111/24 scope global eth0\n'
   printf '3: eth1 inet %s/32 scope global eth1\n' "$test_address"
 }
-PROFILE_SCOPE_ADDRESS_SHA256="$(printf %s 192.0.2.11 | sha256sum | awk '{print $1}')"
+digest() { printf '%s' "$1" | sha256sum | awk '{print $1}'; }
+test_pin="$(digest test-node)"
+single_sum="$(sed "s/__NODE_PIN__/$test_pin/" bin/tokervpn-profile-scope.cjs | sha256sum | awk '{print $1}')"
+single_binding="$(digest 192.0.2.11) single $test_pin $single_sum"
+PROFILE_BINDING="$single_binding"
 test_address=192.0.2.12
 (
   docker() { exit 91; }
@@ -41,33 +45,31 @@ grep -Fq 'Unsupported RemnaNode bundle' "$STAGE_DIR/error"
   report_profile_scope start >"$STAGE_DIR/status" 2>&1
   grep -Fq 'штатное сравнение профиля' "$STAGE_DIR/status"
 )
-# Each entry must render exactly the module verified in the rollout.
+# All bindings are synthetic. Templates without a binding have no target.
 [[ "$(sha256sum bin/tokervpn-profile-multi.cjs | awk '{print $1}')" == "$PROFILE_SCOPE_MULTI_SHA256" ]]
-declare -A seen=() seen_pins=()
-while read -r address_hash pin checksum; do
-  [[ "$address_hash" =~ ^[a-f0-9]{64}$ && "$address_hash" != "$PROFILE_SCOPE_ADDRESS_SHA256" ]]
-  [[ "$pin" =~ ^[a-f0-9]{64}$ && "$checksum" =~ ^[a-f0-9]{64}$ ]]
-  [[ -z "${seen[$address_hash]:-}" && -z "${seen_pins[$pin]:-}" ]]
-  seen[$address_hash]=1
-  seen_pins[$pin]=1
-  [[ "$(sed "s/__NODE_PIN__/$pin/" bin/tokervpn-profile-multi.cjs | sha256sum | awk '{print $1}')" == "$checksum" ]]
-done < <(profile_scope_bindings)
-(( ${#seen[@]} > 0 ))
-
-# Exercise selection with an example address instead of any operator IP.
-# An offline node keeps its earlier comparison but may not opt into live changes.
+write_profile_scope_module "$STAGE_DIR/bound.cjs"
+[[ "$(sha256sum "$STAGE_DIR/bound.cjs" | awk '{print $1}')" == "$single_sum" ]]
 (
   test_address=192.0.2.16
-  COMPARISON_ONLY_ADDRESS="$(printf %s "$test_address" | sha256sum | awk '{print $1}')"
+  expected="$({
+    sed -e "s/__NODE_PIN__/$test_pin/" -e '/^module\.exports={capture,unchanged};$/q' bin/tokervpn-profile-multi.cjs
+    printf '%s\n' 'module.exports.updatePeers = () => false;'
+  } | sha256sum | awk '{print $1}')"
+  PROFILE_BINDING="$(digest "$test_address") compare $test_pin $expected"
   profile_scope_target
-  [[ "$PROFILE_SCOPE_PIN" == "$COMPARISON_ONLY_PIN" ]]
+  [[ "$PROFILE_MODE" == compare ]]
   write_profile_scope_module "$STAGE_DIR/bound.cjs"
-  [[ "$(sha256sum "$STAGE_DIR/bound.cjs" | awk '{print $1}')" == "$COMPARISON_ONLY_SHA256" ]]
   node -e 'if (require(process.argv[1]).updatePeers({}, {}) !== false) process.exit(1)' "$STAGE_DIR/bound.cjs"
 )
-test_hash="$(printf %s 192.0.2.15 | sha256sum | awk '{print $1}')"
-read -r _ test_pin test_checksum < <(profile_scope_bindings)
-profile_scope_bindings() { printf '%s %s %s\n' "$test_hash" "$test_pin" "$test_checksum"; }
+for invalid in "" "$single_binding extra" "$single_binding"$'\n'"$single_binding" \
+    "$single_binding $test_pin $test_pin $test_pin" "bad multi $test_pin $single_sum"; do
+  PROFILE_BINDING="$invalid"
+  if profile_scope_target; then exit 90; fi
+  [[ -z "$PROFILE_SCOPE_EXPECTED$PROFILE_SCOPE_PIN$WATCH_ENTRY" ]]
+done
+test_checksum="$(sed "s/__NODE_PIN__/$test_pin/" bin/tokervpn-profile-multi.cjs | sha256sum | awk '{print $1}')"
+multi_binding="$(digest 192.0.2.15) multi $test_pin $test_checksum"
+PROFILE_BINDING="$multi_binding"
 test_address=192.0.2.15
 profile_scope_target
 [[ "$PROFILE_SCOPE_PIN" == "$test_pin" ]]
@@ -82,8 +84,58 @@ test_address=192.0.2.12
 if profile_scope_target; then exit 95; fi
 [[ -z "$PROFILE_SCOPE_PIN" && -z "$PROFILE_SCOPE_EXPECTED" ]]
 test_address=192.0.2.11
+PROFILE_BINDING="$single_binding"
 profile_scope_target
-[[ -z "$PROFILE_SCOPE_PIN" && "$PROFILE_SCOPE_EXPECTED" == "$PROFILE_SCOPE_MODULE_SHA256" ]]
+[[ "$PROFILE_SCOPE_PIN" == "$test_pin" && "$PROFILE_SCOPE_EXPECTED" == "$single_sum" ]]
+(
+  PROFILE_BINDING="$single_binding $(digest "$test_address") $(digest peer) $(digest node.example.org)"
+  profile_scope_target
+  [[ "$WATCH_ENTRY" == "$(digest "$test_address")" && "$WATCH_DOMAIN" == "$(digest node.example.org)" ]]
+)
+(
+  COMPOSE_FILE="$STAGE_DIR/compose"
+  PROFILE_SCOPE_FILE="$STAGE_DIR/scope"
+  select_monitor_panel() { MONITOR_AUTO_PANEL=fixture; }
+  fetch_private_binding() { return 1; }
+  load_private_binding 2>/dev/null
+  [[ -z "$PROFILE_BINDING" ]]
+  printf 'image: remnanode-profile-scope:fixture\n' >"$COMPOSE_FILE"
+  recover_installed_binding() { return 1; }
+  if (load_private_binding) 2>/dev/null; then exit 97; fi
+  printf '%s\n' "$single_binding" >"$PROFILE_SCOPE_FILE"
+  chmod 600 "$PROFILE_SCOPE_FILE"
+  require_trusted_root_file() { [[ -f "$1" && ! -L "$1" ]]; }
+  stat() { if [[ "$2" == %a ]]; then echo 600; else echo 210; fi; }
+  load_private_binding 2>/dev/null
+  [[ "$PROFILE_MODE" == single && "$PROFILE_BINDING" == "$single_binding" ]]
+  fetch_private_binding() { echo legacy; }
+  load_private_binding
+  [[ "$PROFILE_MODE" == single && "$PROFILE_BINDING" == "$single_binding" ]]
+  fetch_private_binding() { printf '%s\n' "$multi_binding"; }
+  if (load_private_binding) 2>/dev/null; then exit 98; fi
+  [[ "$(cat "$PROFILE_SCOPE_FILE")" == "$single_binding" ]]
+  rm -f "$PROFILE_SCOPE_FILE" "$COMPOSE_FILE"
+)
+if (( EUID == 0 )); then
+  (
+    SSH_PEERS_NODE_IP="$STAGE_DIR/node-ip"
+    TRANSPORT_SCRIPT="$STAGE_DIR/no-watch"
+    printf '1.1.1.1\n' >"$SSH_PEERS_NODE_IP"
+    timeout() {
+      [[ "$1" == 12 && "$2" == docker && "$3" == cp && "$4" == remnanode:/opt/app/dist/tokervpn-profile-scope.cjs ]] || return 1
+      cp "$STAGE_DIR/bound.cjs" "$5"
+    }
+    for PROFILE_BINDING in "$single_binding" "$multi_binding"; do
+      if [[ "$PROFILE_BINDING" == "$single_binding" ]]; then test_address=192.0.2.11; else test_address=192.0.2.15; fi
+      profile_scope_target
+      write_profile_scope_module "$STAGE_DIR/bound.cjs"
+      [[ "$(recover_installed_binding)" == "$(digest 1.1.1.1) $PROFILE_MODE $PROFILE_SCOPE_PIN $PROFILE_SCOPE_EXPECTED" ]]
+    done
+    printf '//tampered\n' >>"$STAGE_DIR/bound.cjs"
+    if recover_installed_binding >/dev/null 2>&1; then exit 99; fi
+    rm -f "$SSH_PEERS_NODE_IP"
+  )
+fi
 echo "PASS profile scope selection, module pin and incompatible bundle refusal"
 
 # Optional integration on the disposable amd64 CI runner only.
@@ -115,6 +167,7 @@ echo "PASS verified cold build and reuse without rebuilding"
 
 # Verify another install from the same base with the multi-inbound variant.
 test_address=192.0.2.15
+PROFILE_BINDING="$multi_binding"
 SELECTED_IMAGE="$base"
 SELECTED_IMAGE_ID="$base_id"
 RESUME_TLS=0

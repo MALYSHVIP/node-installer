@@ -15,14 +15,13 @@ class AutoTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        self.panel = '192.0.2.9'
+        self.panel = '1.1.1.1'  # All network operations are mocked.
         self.body = b'monitor.example.org\n-\nfixture\n'
         pem = b'-----BEGIN PUBLIC KEY-----\nfixture\n-----END PUBLIC KEY-----\n'
         g = self.g = runpy.run_path(str(BIN/'remnanode-ssh-peers-pull'))['maintain'].__globals__
         for key in ('SITE_FILE','TOKEN_FILE','NODE_IP_FILE','NODE_ENV','PUBLIC_KEY','MASTER_MODE'):
             g[key] = root/key
-        g.update(PANEL_SHA256=hashlib.sha256(self.panel.encode()).hexdigest(),
-                 PUBLIC_KEY_SHA256=hashlib.sha256(pem).hexdigest(),
+        g.update(PUBLIC_KEY_SHA256=hashlib.sha256(pem).hexdigest(),
                  SITE_SHA256=hashlib.sha256(self.body).hexdigest(),
                  run=Mock(return_value=self.body), write_hooks=Mock(),
                  enroll=Mock(), sync=Mock())
@@ -60,6 +59,21 @@ class AutoTests(unittest.TestCase):
             g['install_auto'](self.panel)
         g['run'].assert_not_called()
         g['write_hooks'].assert_not_called()
+
+    def test_scope_is_narrow_and_cannot_contain_commands_or_tokens(self):
+        parse = self.g['parse_scope']
+        def result(row):
+            return {'ip': self.panel, 'scope': row}
+        row = ['multi', 'a'*64, 'b'*64]
+        self.assertEqual(parse(result([]), self.panel), 'native')
+        self.assertTrue(parse(result(row), self.panel).endswith(' '.join(row)))
+        for bad in [None, {}, [1], ['single', 'c'*64, 'a'*64+'\\n'],
+                    ['bad', *row[1:]], [*row, 'extra'], [*row, {}, {}, {}]]:
+            with self.assertRaises(ValueError):
+                parse(result(bad), self.panel)
+        for bad in [dict(result(row), token='dummy'), dict(result(row), ip='other')]:
+            with self.assertRaises(ValueError):
+                parse(bad, self.panel)
 
     def test_bad_descriptor_refused(self):
         g = self.g

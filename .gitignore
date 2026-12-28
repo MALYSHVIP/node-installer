@@ -1,3 +1,15 @@
 .DS_Store
 __pycache__/
 *.py[cod]
+
+# Deployment configuration stays outside the repository.
+*.pem
+*.key
+*.p12
+*.pfx
+.env*
+installer-scopes.json
+installer-scope
+remnanode-monitor.conf
+tokens.json
+policy.json
