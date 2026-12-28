@@ -129,6 +129,107 @@ request_letsencrypt_certificate certonly --webroot
 grep -qx 'certificate ready' "$T/certbot-http01.log"
 """)
 
+    def test_acme_stops_after_confirmed_different_target(self):
+        result = self.shell(r"""
+BACKUP_DIR="$T"
+XHTTP_DOMAIN=node.example.com
+ACME_PROXY_FILE="$T/none"
+MUTATION_STARTED=1
+rollback_from_backup() { echo rollback >>"$T/rollback"; }
+run_certbot_attempt() {
+  echo try >>"$T/attempts"
+  echo 'Type: connection'
+  echo 'Detail: 192.0.2.9: Fetching http://node.example.com/.well-known/acme-challenge/opaque: Connection refused'
+  return 1
+}
+timeout() {
+  [[ "$1 $2 $3 $4 $5 $6" == "8s python3 -I - $XHTTP_DOMAIN $T/certbot-http01.log" ]] || return 91
+  cat >/dev/null
+}
+request_letsencrypt_certificate certonly --webroot
+""", ok=False)
+        self.assertIn("Проверьте A/AAAA и TCP/80", result.stdout + result.stderr)
+        self.assertEqual((self.root / "attempts").read_text(), "try\n")
+        self.assertEqual((self.root / "rollback").read_text(), "rollback\n")
+        for value in ("192.0.2.9", "node.example.com", "opaque"):
+            self.assertNotIn(value, result.stdout + result.stderr)
+
+    def test_acme_mismatch_uses_ca_dns_and_interfaces(self):
+        from unittest.mock import patch
+        import ipaddress
+        import json
+        import socket
+        src = SCRIPT.read_text().split("<<'PY_TARGET'\n", 1)[1].split("\nPY_TARGET", 1)[0]
+        scope = {}
+        exec(src.split("\nsys.exit(", 1)[0], scope)
+        log = self.root / "certbot.log"
+        def mismatch(failed, records, interfaces, name="node.example.org", prefix=""):
+            log.write_text(f"  Detail: {prefix}{failed}: Fetching http://{name}/.well-known/acme-challenge/test: Timeout during connect\n")
+            payload = json.dumps([{"addr_info": [{"local": ip} for ip in interfaces]}])
+            with patch.object(socket, "getaddrinfo", return_value=[(0,0,0,"",(ip,80)) for ip in records]), \
+                    patch.object(subprocess, "check_output", return_value=payload):
+                return scope["mismatch"]("node.example.org", log)
+
+        old, own = "192.0.2.9", "192.0.2.10"
+        v6, own6 = "2001:db8::1", "2001:db8::2"
+        self.assertFalse(mismatch(old, [old], ["198.51.100.2"]))
+        self.assertFalse(mismatch(old, [old], []))
+        # Treat documentation-only fixture addresses as public in these cases.
+        with patch.object(ipaddress.IPv4Address, "is_global", True), \
+                patch.object(ipaddress.IPv6Address, "is_global", True):
+            self.assertTrue(mismatch(old, [old], [own]))
+            self.assertTrue(mismatch("["+v6+"]", [v6], [own6], prefix="During secondary validation: "))
+            self.assertTrue(mismatch(v6, [v6], [own6]))
+            self.assertFalse(mismatch(old, [old], [own6]))
+            self.assertFalse(mismatch(old, [own], [own6, own]))
+            self.assertFalse(mismatch(old, [old, own], [own]))
+            self.assertFalse(mismatch(old, [old, own6], [own, own6]))
+            self.assertFalse(mismatch(old, [old], [own], name="other.example.org"))
+            self.assertFalse(mismatch(old, ["192.0.2.11"], [own]))
+
+    def test_acme_diagnostic_failure_allows_normal_retry(self):
+        self.shell(r"""
+BACKUP_DIR="$T"
+ACME_PROXY_FILE="$T/none"
+XHTTP_DOMAIN=node.example.com
+find_usable_certbot_lineage() { return 1; }
+verify_acme_http_path() { echo checked >>"$T/checks"; }
+timeout() { [[ "$1" == 8s ]] && echo called >>"$T/probes"; return 124; }
+run_certbot_attempt() {
+  echo try >>"$T/attempts"
+  [[ -f "$T/checks" ]] && return 0
+  echo 'Type: connection'
+  echo 'Detail: 192.0.2.9: Fetching http://node.example.com/.well-known/acme-challenge/test: Connection refused'
+  return 1
+}
+request_letsencrypt_certificate certonly --webroot
+[[ "$(cat "$T/probes")" == called && "$(cat "$T/checks")" == checked ]]
+(( $(wc -l <"$T/attempts") == 2 ))
+""")
+
+    def test_acme_local_only_success_with_no_hairpin_is_private(self):
+        result = self.shell(r"""
+NGINX_ACME_ROOT="$T/root"
+mkdir -p "$NGINX_ACME_ROOT/.well-known/acme-challenge"
+XHTTP_DOMAIN=node.example.com
+curl() {
+  local body=""
+  [[ " $* " == *' -s '* && " $* " != *' -sS '* ]] || return 99
+  if [[ " $* " == *' --resolve '* ]]; then
+    while [[ "$1" != -o ]]; do shift; done
+    body="$2"
+    cat "$NGINX_ACME_ROOT"/.well-known/acme-challenge/rwnode-preflight.* >"$body"
+    printf 200
+  else
+    printf 000
+    return 7
+  fi
+}
+verify_acme_http_path
+""")
+        self.assertNotIn("node.example.com", result.stdout + result.stderr)
+        self.assertIn("A/AAAA", result.stdout + result.stderr)
+
     def test_acme_does_not_retry_wrong_challenge_content(self):
         result = self.shell("""
 BACKUP_DIR="$T"

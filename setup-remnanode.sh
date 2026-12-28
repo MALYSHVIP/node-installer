@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.28"
+INSTALLER_VERSION="4.1.29"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -5128,7 +5128,7 @@ verify_acme_http_path() (
   printf '%s' "$token" >"$probe"
   chmod 0644 "$probe"
   while (( attempt <= 3 )); do
-    code="$(curl --noproxy '*' --proto '=http' -sS --connect-timeout 5 --max-time 10 \
+    code="$(curl --noproxy '*' --proto '=http' -s --connect-timeout 5 --max-time 10 \
       --resolve "$XHTTP_DOMAIN:80:127.0.0.1" -o "$body" -w '%{http_code}' \
       "http://$XHTTP_DOMAIN/.well-known/acme-challenge/$(basename "$probe")")" || code=000
     if [[ "$code" == 200 ]] && [[ "$(cat "$body")" == "$token" ]]; then
@@ -5136,7 +5136,7 @@ verify_acme_http_path() (
       [[ "${1:-}" != local-only ]] || return 0
       # The public path can legitimately be unavailable from inside a NAT.
       # Diagnose it, but do not pretend an internal probe is external validation.
-      code="$(curl --noproxy '*' --proto '=http' -sS --connect-timeout 5 --max-time 12 \
+      code="$(curl --noproxy '*' --proto '=http' -s --connect-timeout 5 --max-time 12 \
         -o "$body" -w '%{http_code}' \
         "http://$XHTTP_DOMAIN/.well-known/acme-challenge/$(basename "$probe")")" || code=000
       if [[ "$code" == 200 ]] && [[ "$(cat "$body")" == "$token" ]]; then
@@ -5144,7 +5144,7 @@ verify_acme_http_path() (
       elif [[ "$code" != 000 ]]; then
         die "ACME через домен возвращает HTTP $code или чужое содержимое. Проверьте DNS/proxy; сертификат не запрашивался."
       else
-        warn "Публичный HTTP self-check недоступен (маршрут/NAT); локальный файл проверен. Доступ извне проверит Let's Encrypt."
+        warn "Локальный файл доступен, но проверка через домен не прошла. Проверьте A/AAAA и TCP/80. Доступ извне проверит Let's Encrypt."
       fi
       return 0
     fi
@@ -5302,6 +5302,44 @@ copy_tls_pair() {
   ln -sfnT privkey.pem "$TLS_DIR/cert.key"
 }
 
+acme_http_target_mismatch() {
+  # Only stop retries after an external connection failure. The first
+  # validation must still work for reverse proxies and NAT without hairpin.
+  grep -Eiq '^[[:space:]]*Type:[[:space:]]+connection[[:space:]]*$' "$1" || return 1
+  grep -Eiq 'Fetching http://' "$1" || return 1
+  timeout 8s python3 -I - "$XHTTP_DOMAIN" "$1" 2>/dev/null <<'PY_TARGET'
+import ipaddress
+import json
+import re
+import socket
+import subprocess
+import sys
+
+def mismatch(domain, path):
+    with open(path, encoding="utf-8", errors="replace") as log:
+        detail = re.search(
+            r"(?im)^\s*Detail:\s+(?:During secondary validation:\s+)?"
+            r"\[?([0-9a-f:.]+)\]?:\s+Fetching http://" + re.escape(domain)
+            + r"(:80)?/\.well-known/acme-challenge/", log.read())
+    if not detail:
+        return False
+    failed = ipaddress.ip_address(detail[1])
+    dns = {ipaddress.ip_address(item[4][0]) for item in
+           socket.getaddrinfo(domain, 80, type=socket.SOCK_STREAM)}
+    if failed not in dns:
+        return False  # Already changed, allow the next attempt.
+    interfaces = json.loads(subprocess.check_output(
+        ["ip", "-j", "address", "show", "scope", "global"], timeout=3))
+    local = {ipaddress.ip_address(addr["local"]) for interface in interfaces
+             for addr in interface["addr_info"]}
+    return dns.isdisjoint(local) and any(
+        ip.version == failed.version and ip.is_global and not ip.is_multicast
+        for ip in local)
+
+sys.exit(0 if mismatch(sys.argv[1], sys.argv[2]) else 1)
+PY_TARGET
+}
+
 acme_failure_kind() {
   local output="$1" rc="$2"
   # Inspect this Certbot invocation only. A timeout must not override a
@@ -5444,11 +5482,16 @@ request_acme_certificate() {
     # Logs can contain proxy or DNS provider details. Keep them root-only.
     install -m 0600 "$output" "$BACKUP_DIR/certbot-$method.attempt-$attempt.log"
     kind="$(acme_failure_kind "$output" "$rc")"
+    if [[ "$method" == http01 && "$kind" == validation ]] && acme_http_target_mismatch "$output"; then
+      kind=target_mismatch
+      break
+    fi
     if [[ "$kind" == stop ]] || (( attempt == 4 )); then
       break
     fi
   done
   case "$kind" in
+    target_mismatch) hint="Центр сертификации не смог подключиться. Адрес из DNS не совпадает с адресами ноды. Проверьте A/AAAA и TCP/80, а при наличии прокси проверьте передачу HTTP-01. Повторы остановлены." ;;
     finalize) hint="Центр сертификации не нашёл авторизацию при завершении заказа." ;;
     transport) hint="Проверьте исходящий HTTPS к API центра сертификации." ;;
     validation)
