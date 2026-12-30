@@ -103,27 +103,126 @@ def matches(binding, sockets):
     return addr in ('0.0.0.0', '::') and (kind, '*', port) in sockets
 
 
+def pool_members(index, pool):
+    prefixes = pool.get('selector')
+    if isinstance(prefixes, str):
+        prefixes = [prefixes]
+    if not isinstance(prefixes, list) or not prefixes or not all(isinstance(p, str) and p for p in prefixes):
+        return []
+    return [tag for tag in index if tag.startswith(tuple(prefixes))]
+
+
+def adaptive_pool(cfg, probe_url=None):
+    """Build a private panel candidate in memory. Never print or persist the profile."""
+    import copy
+    from urllib.parse import urlsplit
+    c = copy.deepcopy(cfg)
+    pools = c['routing']['balancers']
+    rules = c['routing']['rules']
+    pool, = pools
+    bal = pool['tag']
+    selectors = pool['selector']
+    index = {x['tag']: x for x in c['outbounds']}
+    members = pool_members(index, pool)
+    if (len(index) != len(c['outbounds']) or not isinstance(selectors, list) or len(selectors) != 1
+            or not 3 <= len(members) <= 64 or pool.get('fallbackTag')
+            or pool.get('strategy', {}).get('type', '').lower() != 'roundrobin'
+            or 'observatory' in c or 'burstObservatory' in c
+            or not bal or not rules or rules[-1].get('balancerTag') != bal
+            or not rules[-1].get('inboundTag') or 'outboundTag' in rules[-1]
+            or any(r.get('balancerTag') for r in rules[:-1])):
+        raise ValueError('not an isolated round robin pool')
+    def target(tag):
+        result = dict(index[tag])
+        del result['tag']
+        return result
+    example = target(members[0])
+    if (example.get('protocol') not in HY or example.get('settings', {}).get('version') != 2
+            or any(target(t) != example for t in members[1:])):
+        raise ValueError('different exits or transports')
+    reserve = bal + '-reserve'
+    loop = bal + '-retry'
+    source = bal + '-recheck'
+    names = set(index) | {i['tag'] for i in c['inbounds']}
+    if (names.intersection((reserve, loop, source)) or loop.startswith(selectors[0])
+            or any(source in (r.get('inboundTag') or []) for r in rules)):
+        raise ValueError('reserved name collision')
+    # No public listener. Even during cold start or a probe outage, use the
+    # original channels, with no direct egress and no recursive fallback.
+    pools.append(dict(tag=reserve, selector=selectors[:], strategy=dict(type='roundRobin')))
+    rules.append(dict(type='field', inboundTag=[source], balancerTag=reserve))
+    c['outbounds'].append(dict(tag=loop, protocol='loopback', settings=dict(inboundTag=source)))
+    pool['fallbackTag'] = loop
+    expected = max(2, (len(members) * 4 + 4) // 5)
+    pool['strategy'] = dict(type='leastLoad', settings=dict(
+        expected=expected, baselines=['500ms'], tolerance=0.34, maxRTT='1800ms'))
+    ping = dict(interval='10s', sampling=3, timeout='4s', httpMethod='GET')
+    if probe_url is not None:
+        url = urlsplit(probe_url)
+        if url.scheme != 'https' or not url.hostname or url.username is not None or url.fragment:
+            raise ValueError('invalid probe endpoint')
+        ping['destination'] = probe_url
+    c['burstObservatory'] = dict(subjectSelector=selectors[:], pingConfig=ping)
+    return c
+
+
 def selected(cfg, tags):
-    """Use only routes that can apply to a local inbound. Stop at a catch-all."""
+    """Follow selectors and loopbacks without treating a balancer as a direct exit."""
     outputs = cfg.get('outbounds') or []
     index = {o['tag']: o for o in outputs if o.get('tag')}
+    routing = cfg.get('routing') or {}
+    pools = routing.get('balancers') or []
+    table = {p['tag']: p for p in pools if p.get('tag')}
     found = {}
-    unknown = not outputs or len(index) != len([o for o in outputs if o.get('tag')])
-    for tag in tags:
-        for rule in (cfg.get('routing') or {}).get('rules', []):
+    unknown = (not outputs or len(index) != len([o for o in outputs if o.get('tag')])
+               or len(table) != len(pools))
+    done = set()
+
+    def visit(tag, stack):
+        nonlocal unknown
+        if tag in stack or len(stack) >= 8 or len(done) > 64:
+            unknown = True
+            return
+        if tag in done:
+            return
+        done.add(tag)
+        for rule in routing.get('rules', []):
             sources = rule.get('inboundTag')
             if sources and (not isinstance(sources, list) or tag not in sources):
                 continue
             dst = rule.get('outboundTag')
-            if dst in index:
-                found[dst] = index[dst]
+            bal = rule.get('balancerTag')
+            if bal and not dst:
+                pool = table.get(bal, {})
+                choices = pool_members(index, pool)
+                if not choices:
+                    unknown = True
+                if pool.get('fallbackTag'):
+                    choices.append(pool['fallbackTag'])
             else:
-                unknown = True
-            if set(rule) <= {'type', 'inboundTag', 'ruleTag', 'outboundTag'} and dst:
+                choices = [dst]
+                if bal:
+                    unknown = True
+            for key in choices:
+                out = index.get(key)
+                if not out:
+                    unknown = True
+                elif out.get('protocol') == 'loopback':
+                    via = (out.get('settings') or {}).get('inboundTag')
+                    if isinstance(via, str) and via:
+                        visit(via, stack + (tag,))
+                    else:
+                        unknown = True
+                else:
+                    found[key] = out
+            if set(rule) <= {'type', 'inboundTag', 'ruleTag', 'outboundTag', 'balancerTag'} and (dst or bal):
                 break
         else:
             if outputs:
                 found[outputs[0].get('tag')] = outputs[0]
+
+    for tag in tags:
+        visit(tag, ())
     return list(found.values()), unknown
 
 
@@ -190,6 +289,7 @@ def inspect(cfg, sockets, probe=route_ready):
                 if addr in ('::', '0.0.0.0'):
                     result['public_udp'].append(port)
         outputs, uncertain = selected(cfg, [inbound.get('tag')])
+        path['proxy_channels'] = sum(out.get('protocol') in PROXIES for out in outputs)
         modes, specs = set(), set()
         for out in outputs:
             proto = out.get('protocol')
@@ -257,11 +357,42 @@ def edge_target(cfg, sockets, expected_path, expected_socket):
     return targets[0] if len(targets) == 1 else '-'
 
 
+def pool_stats(cfg):
+    """Report counts only. Unavailable API is distinct from an empty selection."""
+    if not cfg.get('burstObservatory'):
+        return []
+    pools = [p for p in (cfg.get('routing') or {}).get('balancers', [])
+             if (p.get('strategy') or {}).get('type', '').lower() == 'leastload']
+    index = {x['tag']: x for x in cfg.get('outbounds', []) if x.get('tag')}
+    local = [i.get('listen', '').split(',')[0] for i in cfg.get('inbounds', []) if i.get('tag') == API]
+    result = []
+    for pool in pools[:2]:
+        expected = set(pool_members(index, pool))
+        info = dict(channels=len(expected), selected=None)
+        result.append(info)
+        name = pool.get('tag', '')
+        if (len(local) != 1 or not local[0].startswith(('@', '/'))
+                or 'RoutingService' not in (cfg.get('api') or {}).get('services', [])
+                or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,126}', name)):
+            continue
+        try:
+            output = run('docker', 'exec', 'remnanode', 'xray', 'api', 'bi', '--timeout=2',
+                         '--server=unix:' + local[0], name)
+            _, header, listing = output.partition('Selects:')
+            lines = [line.split() for line in listing.splitlines() if line.strip()]
+            if header and all(len(row) == 2 and row[0].isdigit() and row[1] in expected for row in lines):
+                info['selected'] = len({row[1] for row in lines})
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            pass
+    return result
+
+
 def sample():
     try:
         pid, cfg = read_profile()
         sockets = owned(pid, run('ss', '-Hlnutp'), run('ss', '-Hlxnp'))
         report = inspect(cfg, sockets)
+        report['pools'] = pool_stats(cfg)
         report['edge'] = edge_target(cfg, sockets, os.getenv('EXPECTED_PATH'), os.getenv('EXPECTED_SOCKET'))
         return report
     except Exception:

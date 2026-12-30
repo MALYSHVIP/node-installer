@@ -14,7 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 # Do not restart unrelated production services during dependency installation.
 export NEEDRESTART_MODE=l
 
-INSTALLER_VERSION="4.1.29"
+INSTALLER_VERSION="4.1.30"
 INSTALLER_REPO="${INSTALLER_REPO:-MALYSHVIP/node-installer}"
 INSTALLER_REF="${INSTALLER_REF:-main}"
 INSTALLER_MAIN_BASHPID="$BASHPID"
@@ -62,7 +62,7 @@ XHTTP_GUARD_MARKER="/run/remnanode-xhttp-guard.last-restart"
 PROFILE_HEALTH_SCRIPT="/usr/local/sbin/remnanode-profile-health"
 PROFILE_HEALTH_TIMER="/etc/systemd/system/remnanode-profile-health.timer"
 PROFILE_HEALTH_SERVICE="/etc/systemd/system/remnanode-profile-health.service"
-PROFILE_HEALTH_SHA256="80471585e5bf82fc73cd35642330b7867b97905c6c509b3c4f5487e9e6dccd16"
+PROFILE_HEALTH_SHA256="6545369bdb84f0fce02e779e3b228c29efce8098bbf29cad81cba546e85f651e"
 AUTO_GO_LIMIT=""
 TRANSPORT_SCRIPT="/usr/local/sbin/toker-sweden-check"
 TRANSPORT_TIMER="/etc/systemd/system/toker-sweden-check.timer"

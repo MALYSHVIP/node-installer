@@ -155,3 +155,76 @@ sed() { echo 960MiB; }
 [[ "$(node_memory_target)" == manual=960MiB ]]
 """
         subprocess.run(['bash', '-c', command], cwd=ROOT, timeout=8, check=True)
+
+
+class PoolTest(unittest.TestCase):
+    def setUp(self):
+        self.items = [dict(tag='channel-'+str(n), protocol='hysteria',
+                          settings=dict(version=2, address='fd00::2', port=9000),
+                          streamSettings=dict(hysteriaSettings=dict(auth='redact'))) for n in range(12)]
+        self.source = dict(
+            inbounds=[hy(5451)], outbounds=[dict(tag='deny', protocol='blackhole')] + self.items,
+            routing=dict(rules=[dict(type='field', port='25', outboundTag='deny'),
+                                dict(type='field', inboundTag=['a'], balancerTag='group')],
+                         balancers=[dict(tag='group', selector=['channel-'], strategy=dict(type='roundRobin'))]))
+
+    def test_isolated_candidate(self):
+        before = json.dumps(self.source)
+        trial = H['adaptive_pool'](self.source)
+        self.assertEqual(json.dumps(self.source), before)
+        self.assertEqual(trial['routing']['rules'][:-1], self.source['routing']['rules'])
+        self.assertEqual(trial['outbounds'][:-1], self.source['outbounds'])
+        primary, reserve = trial['routing']['balancers']
+        self.assertEqual(primary['strategy']['settings']['expected'], 10)
+        self.assertEqual(primary['strategy']['type'], 'leastLoad')
+        self.assertEqual(primary['fallbackTag'], trial['outbounds'][-1]['tag'])
+        self.assertEqual(trial['outbounds'][-1]['protocol'], 'loopback')
+        self.assertEqual(trial['routing']['rules'][-1]['inboundTag'],
+                         [trial['outbounds'][-1]['settings']['inboundTag']])
+        self.assertEqual(reserve['selector'], primary['selector'])
+        self.assertEqual(reserve['strategy']['type'], 'roundRobin')
+        self.assertNotIn('fallbackTag', reserve)
+        self.assertEqual(trial['burstObservatory']['subjectSelector'], primary['selector'])
+        self.assertRaises(ValueError, H['adaptive_pool'], trial)
+        for obj in [self.source, trial]:
+            checks = []
+            r = H['inspect'](obj, {('udp', '*', 5451)}, lambda spec: checks.append(spec) or True)
+            self.assertEqual((r['state'], r['routing'], len(checks)), ('ready', 'proxy', 1))
+            self.assertEqual(r['paths'][0]['proxy_channels'], 12)
+            self.assertNotIn('redact', json.dumps(r))
+
+    def test_unrelated_or_ambiguous(self):
+        make = H['adaptive_pool']
+        self.assertRaises(ValueError, make, self.source, 'http://localhost/')
+        self.assertRaises(ValueError, make, dict(self.source, observatory={}))
+        self.items[0]['settings']['port'] += 1
+        self.assertRaises(ValueError, make, self.source)
+        self.items[0]['settings']['port'] -= 1
+        self.source['routing']['balancers'][0]['selector'] = ['missing']
+        self.assertTrue(H['selected'](self.source, ['a'])[1])
+        self.assertRaises(ValueError, make, self.source)
+
+    def test_cycle_and_missing_peer(self):
+        trial = H['adaptive_pool'](self.source)
+        trial['outbounds'][-1]['settings']['inboundTag'] = 'a'
+        self.assertTrue(H['selected'](trial, ['a'])[1])
+        trial['routing']['balancers'][0]['fallbackTag'] = 'absent'
+        self.assertTrue(H['selected'](trial, ['a'])[1])
+        self.items[0]['settings']['address'] = 'fd00::1'
+        r = H['inspect'](self.source, {('udp', '*', 5451)}, lambda s: 'fd00::1' not in s)
+        self.assertEqual((r['state'], r['routes'], r['failed_routes']), ('degraded', 2, 1))
+
+    def test_pool_counts_and_api_failure(self):
+        c = H['adaptive_pool'](self.source)
+        c['api'] = dict(services=['RoutingService'])
+        c['inbounds'].append(dict(tag=H['API'], listen='@local'))
+        for value, expected in [('Selects:\n 1 channel-7\n 2 channel-9', 2),
+                                ('Selects:\n', 0), ('unknown result', None),
+                                ('Selects:\n 1 redact', None)]:
+            with patch.dict(H, run=lambda *a: value):
+                self.assertEqual(H['pool_stats'](c), [dict(channels=12, selected=expected)])
+        def timeout(*args):
+            raise subprocess.TimeoutExpired('runtime', 2)
+        with patch.dict(H, run=timeout):
+            self.assertIsNone(H['pool_stats'](c)[0]['selected'])
+        self.assertEqual(H['pool_stats'](self.source), [])
